@@ -1722,10 +1722,40 @@ def parse_bounds(text: str) -> list[Bound]:
     return found
 
 
+_CHOICE_LEAD = re.compile(
+    r"\b(?:pick|choose|select|have|make|want|get|set|go\s+for)\s+(?:the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z ]{2,28}?)\s+(?:from|as|to\s+be|be)\s+([^,.;\n]{3,48})",
+    re.I,
+)
+_CHOICE_EITHER = re.compile(r"(?:^|[,;.]\s*|\band\s+|\bwith\s+|\bthe\s+)([A-Za-z][A-Za-z ]{1,28}?)\s+(?:is\s+|be\s+)?either\s+([^,.;\n]{3,48})", re.I)
+_CHOICE_TAIL = re.compile(r"\s+(?:only|one\s+or|pls|please|thanks|thx|will\s+do|is\s+fine)\b.*$", re.I)
+
+
+def choice_traits(text: str) -> list[str]:
+    """'pick X from A or B' and 'X either A or B' as property: value pairs."""
+
+    found: list[str] = []
+    raw = str(text or "")
+    for pattern in (_CHOICE_LEAD, _CHOICE_EITHER):
+        for match in pattern.finditer(raw):
+            prop = " ".join(match.group(1).split())
+            value = _CHOICE_TAIL.sub("", " ".join(match.group(2).split()))
+            if not re.search(r"\bor\b", value, re.I) and pattern is _CHOICE_EITHER:
+                continue
+            words = [w.lower() for w in prop.split()]
+            while words and words[0] in ("it's", "its", "that", "which", "on", "of", "in", "and", "with", "then"):
+                words.pop(0)
+            if not words or len(words) > 4 or any(w in _SKIP_PROPS or w in _NOISE or w in _CHATTER for w in words):
+                continue
+            item = f"{' '.join(words)}: {value}"
+            if item not in found:
+                found.append(item)
+    return found
+
+
 def parse_traits(text: str) -> list[str]:
     """Short 'property is value' requirements. Process sentences contribute none."""
 
-    found: list[str] = []
+    found: list[str] = choice_traits(text)
     for prop, value in _TRAIT_RE.findall(str(text or "")):
         prop_name = " ".join(prop.split())
         prop_value = " ".join(value.split())
@@ -2158,7 +2188,24 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text).lower())
 
 
-_KIN_GROUPS = (frozenset({"cpu", "processor", "chipset"}),)
+_KIN_GROUPS = (
+    frozenset({"cpu", "processor", "chipset"}),
+    frozenset({"color", "colour", "finish", "shade"}),
+)
+_CONDITION_WORDS = (
+    ("refurbished", re.compile(r"\b(?:refurbished|refurb|renewed|reconditioned)\b")),
+    ("used", re.compile(r"\b(?:used|second\s*hand|2nd\s*hand|pre[\s-]?owned)\b")),
+    ("new", re.compile(r"\b(?:new|brand\s*new|brandnew|unused|sealed)\b")),
+)
+
+
+def condition_bucket(text: str) -> str | None:
+    low = " ".join(str(text or "").lower().split())
+    for name, pattern in _CONDITION_WORDS:
+        if pattern.search(low):
+            return name
+    return None
+
 
 
 def _kin_words(words: set[str]) -> set[str]:
@@ -2215,6 +2262,13 @@ def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str]
             key_words = [w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun]
             if key_words and all(same_word(w, prop_set) for w in key_words):
                 return "no"
+    wanted = condition_bucket(" ".join(say)) if len(say) <= 2 else None
+    if wanted:
+        for key, raw in pairs:
+            if re.sub(r"[_\-]+", " ", key).lower().strip() == "condition":
+                have_bucket = condition_bucket(raw)
+                if have_bucket:
+                    return "yes" if have_bucket == wanted else "no"
     blob: set[str] = set()
     flat = ""
     for _key, raw in pairs:
@@ -2424,7 +2478,7 @@ def requirement_status(prod: "Product", line: "Line") -> str:
 
 
 _HINT_RE = re.compile(
-    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is|running|powered\s+by|made\s+of|made\s+from|including|containing|equipped\s+with|fitted\s+with|comes?\s+with|finished\s+in)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
+    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is|in(?=\s+(?:an?\s+|the\s+)?\w+\s+(?:finish|colou?r|material))|running|powered\s+by|made\s+of|made\s+from|including|containing|equipped\s+with|fitted\s+with|comes?\s+with|finished\s+in)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
     re.I,
 )
 

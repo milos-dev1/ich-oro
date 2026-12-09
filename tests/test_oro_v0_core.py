@@ -1479,3 +1479,15 @@ def test_counted_items_and_numeric_limits_are_read_from_plain_wording():
     bound = agent.parse_bounds("a processor speed of 4.3 GHz at most")[0]
     assert (bound.kind, bound.number, bound.prop) == ("max", 4.3, "processor speed")
     assert [b for b in agent.parse_bounds("under 4450 cents in total") if b.prop] == []
+
+
+def test_choice_traits_and_condition_bucket():
+    assert agent.choice_traits("Pick light bulb colour from blue or warm white only.") == ["light bulb colour: blue or warm white"]
+    assert agent.choice_traits("Get me a kettle as soon as you can") == []
+    assert agent.condition_bucket("brand new") == "new"
+    assert agent.condition_bucket("Refurbished - grade A") == "refurbished"
+    prod = _product("p-aaaaaaaaaaaa", price=50, title="desktop")
+    prod.nested = {"condition": "brand new"}
+    assert agent.claim_state(prod, "refurbished", set()) == "no"
+    prod.nested = {"colour": "matte black"}
+    assert agent.claim_state(prod, "chrome finish", set()) == "no"
