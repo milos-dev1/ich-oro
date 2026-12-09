@@ -358,6 +358,7 @@ class Line:
         self.paging_done = False
         self.exhausted = False
         self.seen_any = False
+        self.tool_hits = False
         self.reformulations = 0
         self.mode_index = 0
         self.modes: list[Any] = [None]
@@ -5532,7 +5533,7 @@ class Session:
         kept: list[str] = []
         for hint in line.hints:
             words = [w for w in content_words(hint) if w != noun and w not in _PROCESS_WORDS]
-            if re.search(r"\d", hint) or any(same_word(w, vocab) for w in words):
+            if re.search(r"\d", hint) or condition_bucket(hint) or any(same_word(w, vocab) for w in words):
                 kept.append(hint)
         return kept
 
@@ -6367,7 +6368,7 @@ class Session:
         for phrase in spoken:
             words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS]
             if vocab:
-                words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w)]
+                words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w) or condition_bucket(w)]
             words = words[:3]
             if words and noun:
                 query = " ".join(words + [noun])
@@ -6378,7 +6379,7 @@ class Session:
             for phrase in spoken:
                 words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS and w not in _GENERIC_KEY]
                 if vocab:
-                    words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w)]
+                    words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w) or condition_bucket(w)]
                 for word in words[:2]:
                     query = f"{base} {word}"
                     if query not in line.phrasing_tried and word not in tokens(base):
@@ -6395,8 +6396,18 @@ class Session:
             prod.stock is not False
             and requirement_status(prod, line) == "yes"
             and self._unmet(prod, line) == 0
+            and self._plausible(prod, line)
+            and self._named_in_fields(prod, line)
             for prod in line.pool.values()
         )
+
+    def _named_in_fields(self, prod: Product, line: Line) -> bool:
+        """The listing's own short fields carry the product word of this line."""
+
+        noun = self._core_word(line)
+        if not noun or not prod.shorts:
+            return True
+        return same_word(noun, tokens(" ".join(str(v) for v in prod.shorts.values())))
 
     def _advance_phrasing(self, line: Line) -> bool:
         current = line.query
@@ -6488,6 +6499,7 @@ class Session:
         fresh = [prod.id for prod in found if prod.id not in before]
         if found:
             line.seen_any = True
+            line.tool_hits = True
         for prod in found:
             self._follow(line, prod, 0)
         cursor, present = cursor_value(obs)
@@ -6514,8 +6526,9 @@ class Session:
                 line.cursor = None
                 line.page = line.page_start
                 return
-            if line.tool_index + 1 < len(self.search_tools) and not line.seen_any:
+            if line.tool_index + 1 < len(self.search_tools) and not line.seen_any and not line.tool_hits:
                 line.tool_index += 1
+                line.tool_hits = False
                 line.reformulations = 0
                 line.mode_index = 0
                 line.query = line.base_query
