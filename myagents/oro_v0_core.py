@@ -341,6 +341,7 @@ class Product:
         self.has_flag = False
         self.title_key = ""
         self.claim_cache: dict[Any, list[tuple[str, str]]] = {}
+        self.nulls: set[str] = set()
 
 
 class Line:
@@ -1973,6 +1974,12 @@ def field_clash(prod: "Product", request: str) -> bool:
             if decided:
                 continue
             letters = [w for w in value if w.isalpha() and len(w) >= 4 and w not in _FUNCTION_WORDS]
+            if alias and not letters and not decided:
+                said_words = _said_beside(request, words, True)
+                if said_words and not any(_disclaimed(spoken, i, i + span) for i in at):
+                    if all(w.isalpha() and not same_word(w, set(value)) for w in said_words[0]):
+                        return True
+                continue
             if not letters or any(same_word(w, heard) for w in letters):
                 continue
             said_words = _said_beside(request, words, alias)
@@ -1980,6 +1987,8 @@ def field_clash(prod: "Product", request: str) -> bool:
                 if not all(same_word(w, set(value)) for w in said_words[0]):
                     return True
             continue
+        if nested and raw.strip().lower() not in _NULL_VALUES and any(_wants_none(spoken, i, span) for i in at):
+            return True
         if any(_disclaimed(spoken, i, i + span) for i in at):
             continue
         if not nested and not any(_names_a_value(spoken, i, span) for i in at):
@@ -1997,6 +2006,17 @@ def field_clash(prod: "Product", request: str) -> bool:
                 continue
             return True
     return False
+
+
+def _wants_none(spoken: list[str], start: int, span: int) -> bool:
+    """True when the shopper says the field must be empty: no, none, nil or without right at its name."""
+
+    before = " ".join(spoken[max(0, start - 2) : start])
+    after = " ".join(spoken[start + span : start + span + 4])
+    around = " ".join(spoken[max(0, start - 4) : start + span + 5])
+    if re.search(r"\b(?:preference|prefer|matter|matters|care|fussed|mind|any|either|whatever|rather)\b", around):
+        return False
+    return bool(re.search(r"\b(?:no|without|zero)$", before) or re.search(r"^(?:\w+\s+)?(?:nil|none|zero)\b", after))
 
 
 _RANGE_VALUE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*(?:~|-|–|to)\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*$", re.I)
@@ -2111,6 +2131,12 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
             return "yes"
     if named:
         return "no"
+    if has_prop:
+        prop_set = {w for w in content_words(re.sub(r"[_\-]+", " ", prop)) if w not in noun and w not in _GENERIC_KEY}
+        for key in getattr(prod, "nulls", ()):
+            key_words = [w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun]
+            if key_words and all(same_word(w, prop_set) for w in key_words):
+                return "no"
     blob: set[str] = set()
     flat = ""
     for _key, raw in pairs:
@@ -5324,7 +5350,7 @@ class Session:
     def _slot_clash(self, prod: Product, line: Line) -> bool:
         """A field the request spells a value for holds another value here, as the catalog shows it."""
 
-        pool = [item for item in line.pool.values() if item.from_search or not item.anchor]
+        pool = [item for other in self.lines for item in other.pool.values() if item.from_search or not item.anchor]
         signature = (len(pool), sum(len(item.nested) + len(item.shorts) for item in pool), self.query)
         cached = line.slot_cache
         if cached is None or cached[0] != signature:
@@ -6633,6 +6659,8 @@ class Session:
         if key:
             existing.title_key = key
         for key, value in row.items():
+            if value is None or (isinstance(value, str) and _nullish(value)):
+                existing.nulls.add(str(key))
             if isinstance(value, str) and not _ID_EXACT.fullmatch(value):
                 existing.texts.append(value)
                 existing.tokens |= tokens(value)
