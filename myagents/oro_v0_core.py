@@ -62,7 +62,7 @@ _LANE_ORDER = {
     "fill": ("light",),
     "repair": ("light",),
 }
-_CALL_CAP = 36
+_CALL_CAP = 40
 _DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
 _ROLE_BUDGET = {
     "extract": 2,
@@ -3872,7 +3872,7 @@ class Session:
         parsed = None
         attempts = 0
         for lane in ("light", "heavy"):
-            if attempts >= 2 or not self.budget.allow("extract"):
+            if attempts >= 2 or self._capped() or not self.budget.allow("extract"):
                 break
             client = CLIENTS[lane]
             if not model_room(self._elapsed(), float(client.timeout), closing=False):
@@ -3882,6 +3882,7 @@ class Session:
                 json_data={"model": MODELS[lane], "messages": messages, "temperature": 0},
             )
             self.budget.hit("extract")
+            self.calls += 1
             attempts += 1
             content = (message_of(data).get("content") if data else "") or ""
             if not extract_reply_usable(content):
