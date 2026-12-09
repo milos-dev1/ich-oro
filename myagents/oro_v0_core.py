@@ -62,7 +62,7 @@ _LANE_ORDER = {
     "fill": ("light",),
     "repair": ("light",),
 }
-_CALL_CAP = 36
+_CALL_CAP = 40
 _DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
 _ROLE_BUDGET = {
     "extract": 2,
@@ -108,6 +108,17 @@ _NOISE = _FUNCTION_WORDS | _NO_PREFERENCE | frozenset(
     after before anything something everything nothing none ones out left right still
     only just also than then very really here there item product field value
     attribute attributes
+    """.split()
+)
+_STORY_WORDS = frozenset(
+    """
+    monday tuesday wednesday thursday friday saturday sunday weekend weekday weekdays
+    january february march april june july august september october november december
+    today tonight tomorrow yesterday morning afternoon week weeks month months year years
+    must shall may might ought needs wants wanted needed
+    among amongst off because inside outside between during while until since through throughout across along around
+    behind near upon toward towards against beyond despite except unless although though whether whereas once
+    already always never ever again usually every everyone everything next maybe perhaps really quite rather
     """.split()
 )
 _NULL_VALUES = frozenset(
@@ -330,6 +341,7 @@ class Product:
         self.has_flag = False
         self.title_key = ""
         self.claim_cache: dict[Any, list[tuple[str, str]]] = {}
+        self.nulls: set[str] = set()
 
 
 class Line:
@@ -346,6 +358,7 @@ class Line:
         self.paging_done = False
         self.exhausted = False
         self.seen_any = False
+        self.tool_hits = False
         self.reformulations = 0
         self.mode_index = 0
         self.modes: list[Any] = [None]
@@ -390,6 +403,8 @@ class Line:
         self.hard_musts: list[str] = []
         self.synonym = ""
         self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
+        self.vocab_cache: tuple[Any, set[str]] | None = None
+        self.full_cache: tuple[Any, bool] | None = None
         self.extra_opens = 0
 
 
@@ -1452,7 +1467,7 @@ def content_words(text: str) -> list[str]:
     found = []
     for word in _WORD.findall(str(text)):
         low = word.lower()
-        if len(low) < 2 or low.isdigit() or low in _NOISE:
+        if len(low) < 2 or low.isdigit() or low in _NOISE or low in _STORY_WORDS:
             continue
         found.append(low)
     return found
@@ -1582,6 +1597,53 @@ def _process_window(text: str) -> bool:
     return bool(re.search(r"\b(?:messages?|steps?)\b", text, re.I))
 
 
+_SPOKEN_KIND = {
+    "at most": "max", "no more than": "max", "not more than": "max", "up to": "max", "maximum of": "max",
+    "under": "max", "below": "max", "less than": "max", "or under": "max", "or less": "max",
+    "or fewer": "max", "or below": "max", "or lower": "max", "or smaller": "max",
+    "at least": "min", "no less than": "min", "not less than": "min", "no fewer than": "min",
+    "minimum of": "min", "over": "min", "above": "min", "more than": "min", "or over": "min",
+    "or more": "min", "or above": "min", "or higher": "min", "or larger": "min", "or bigger": "min",
+}
+_SPOKEN_STRICT = frozenset({"under", "below", "less than", "over", "above", "more than"})
+_SPOKEN_BOUND_BEFORE = re.compile(
+    r"\b(?P<op>at most|at least|no more than|not more than|no less than|not less than|no fewer than|up to|"
+    r"maximum of|minimum of|less than|more than)\s+(?P<num>\d+(?:\.\d+)?)\b",
+    re.I,
+)
+_SPOKEN_BOUND_AFTER = re.compile(
+    r"\b(?P<num>\d+(?:\.\d+)?)\s*(?:[A-Za-z/%]{1,12}\s+)?"
+    r"(?P<op>at\s+most|at\s+least|or\s+(?:under|less|fewer|below|lower|smaller|over|more|above|higher|larger|bigger))\b",
+    re.I,
+)
+_PROP_CUT = re.compile(r"[,;]|\b(?:and|with|where|plus|that|having|has|which|whose|then|also)\b", re.I)
+
+
+_MONEY_AFTER = re.compile(
+    r"^\s*(?:%|percent|per\s*cent|usd|us\b|eur|gbp|cents?|pennies|penny|dollars?|pounds?|euros?|bucks|messages?|steps?|replies|turns)\b|^\s*%",
+    re.I,
+)
+_TALK_PROPS = frozenset("whole lot total together come budget cost costing price pay spend tell see look looks like love part plain stragglers adrift gaps hold".split())
+
+
+def _spoken_ok(raw: str, end: int, prop: str) -> bool:
+    """A limit on a product trait, not on money, messages or steps."""
+
+    if not prop or _MONEY_AFTER.search(raw[end : end + 24]):
+        return False
+    words = set(prop.lower().split())
+    return not (words & _TALK_PROPS) and not (words & _PROCESS_WORDS)
+
+
+def _prop_before(raw: str, start: int) -> str:
+    """The property words just before a spoken limit."""
+
+    window = raw[max(0, start - 48) : start]
+    window = re.sub(r"(?:\b(?:is|are|of|to be|be|should|must|needs?|has to|the|a|an)|[:=])\s*$", " ", window.strip(), flags=re.I)
+    window = _PROP_CUT.split(window)[-1]
+    return window.strip()
+
+
 def parse_bounds(text: str) -> list[Bound]:
     """Numeric caps and floors, including symbols, phrases, and *_max/*_min keys."""
 
@@ -1636,6 +1698,18 @@ def parse_bounds(text: str) -> list[Bound]:
     ):
         add("min", float(match.group(1)), raw[max(0, match.start() - 32) : match.start()])
 
+    for match in _SPOKEN_BOUND_BEFORE.finditer(raw):
+        if not _spoken_ok(raw, match.end(), _prop_before(raw, match.start())):
+            continue
+        word = match.group("op").lower()
+        add(_SPOKEN_KIND[word], float(match.group("num")), _prop_before(raw, match.start()), strict=word in _SPOKEN_STRICT)
+
+    for match in _SPOKEN_BOUND_AFTER.finditer(raw):
+        if not _spoken_ok(raw, match.start("num") + len(match.group("num")), _prop_before(raw, match.start())):
+            continue
+        word = " ".join(match.group("op").lower().split())
+        add(_SPOKEN_KIND[word], float(match.group("num")), _prop_before(raw, match.start()), strict=word in _SPOKEN_STRICT)
+
     for match in re.finditer(
         r"(?:[$£€]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:dollars?|pennies|cents?))\b",
         raw,
@@ -1649,10 +1723,40 @@ def parse_bounds(text: str) -> list[Bound]:
     return found
 
 
+_CHOICE_LEAD = re.compile(
+    r"\b(?:pick|choose|select|have|make|want|get|set|go\s+for)\s+(?:the\s+|a\s+|an\s+)?([A-Za-z][A-Za-z ]{2,28}?)\s+(?:from|as|to\s+be|be)\s+([^,.;\n]{3,48})",
+    re.I,
+)
+_CHOICE_EITHER = re.compile(r"(?:^|[,;.]\s*|\band\s+|\bwith\s+|\bthe\s+)([A-Za-z][A-Za-z ]{1,28}?)\s+(?:is\s+|be\s+)?either\s+([^,.;\n]{3,48})", re.I)
+_CHOICE_TAIL = re.compile(r"\s+(?:only|one\s+or|pls|please|thanks|thx|will\s+do|is\s+fine)\b.*$", re.I)
+
+
+def choice_traits(text: str) -> list[str]:
+    """'pick X from A or B' and 'X either A or B' as property: value pairs."""
+
+    found: list[str] = []
+    raw = str(text or "")
+    for pattern in (_CHOICE_LEAD, _CHOICE_EITHER):
+        for match in pattern.finditer(raw):
+            prop = " ".join(match.group(1).split())
+            value = _CHOICE_TAIL.sub("", " ".join(match.group(2).split()))
+            if not re.search(r"\bor\b", value, re.I) and pattern is _CHOICE_EITHER:
+                continue
+            words = [w.lower() for w in prop.split()]
+            while words and words[0] in ("it's", "its", "that", "which", "on", "of", "in", "and", "with", "then"):
+                words.pop(0)
+            if not words or len(words) > 4 or any(w in _SKIP_PROPS or w in _NOISE or w in _CHATTER for w in words):
+                continue
+            item = f"{' '.join(words)}: {value}"
+            if item not in found:
+                found.append(item)
+    return found
+
+
 def parse_traits(text: str) -> list[str]:
     """Short 'property is value' requirements. Process sentences contribute none."""
 
-    found: list[str] = []
+    found: list[str] = choice_traits(text)
     for prop, value in _TRAIT_RE.findall(str(text or "")):
         prop_name = " ".join(prop.split())
         prop_value = " ".join(value.split())
@@ -1920,7 +2024,15 @@ def field_clash(prod: "Product", request: str) -> bool:
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
         if not words or (len(words) == 1 and (len(words[0]) < 4 or words[0] in _NOISE)):
             continue
+        alias = False
         spans = _key_windows(spoken, words)
+        if not spans and len(words) >= 2:
+            short = "".join(w[0] for w in words)
+            if 2 <= len(short) <= 4 and short not in _NOISE:
+                spans = _key_windows(spoken, [short])
+                if spans:
+                    words = [short]
+                    alias = True
         at = [i for i, _ in spans]
         if not at:
             continue
@@ -1929,18 +2041,44 @@ def field_clash(prod: "Product", request: str) -> bool:
         if not value or raw.strip().lower() in _FLAG_VALUES:
             continue
         if any(char.isdigit() for char in raw):
-            # One number held by the listing against a different number spoken next to the field name.
+            # A number or a numeric range held by the listing against another number spoken next to the field name.
             held = set(re.findall(r"\d+(?:\.\d+)?", raw))
-            if len(held) != 1 or re.search(r"[-–]|\bto\b", raw):
+            span_raw = _RANGE_VALUE.match(raw)
+            if span_raw:
+                low_end, high_end = sorted((float(span_raw.group(1)), float(span_raw.group(2))))
+            elif len(held) == 1 and not re.search(r"[-–~]|\bto\b", raw):
+                low_end = high_end = float(next(iter(held)))
+            else:
+                held = set()
+            decided = False
+            if held:
+                for i in at:
+                    window = " ".join(spoken[max(0, i - 5) : i + span + 5])
+                    if re.search(r"\b(?:least|most|better|more|less|under|over|above|below|upto|max|min|up|plus|minimum|maximum)\b", window):
+                        continue
+                    said = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", window)}
+                    if said:
+                        decided = True
+                        if not any(low_end - 1e-9 <= n <= high_end + 1e-9 for n in said):
+                            return True
+            if decided:
                 continue
-            for i in at:
-                window = " ".join(spoken[max(0, i - 5) : i + span + 5])
-                if re.search(r"\b(?:least|most|better|more|less|under|over|above|below|upto|max|min|up|plus|minimum|maximum)\b", window):
-                    continue
-                said = set(re.findall(r"\d+(?:\.\d+)?", window))
-                if said and held.isdisjoint(said):
+            letters = [w for w in value if w.isalpha() and len(w) >= 4 and w not in _FUNCTION_WORDS]
+            if alias and not letters and not decided:
+                said_words = _said_beside(request, words, True)
+                if said_words and not any(_disclaimed(spoken, i, i + span) for i in at):
+                    if all(w.isalpha() and not same_word(w, set(value)) for w in said_words[0]):
+                        return True
+                continue
+            if not letters or any(same_word(w, heard) for w in letters):
+                continue
+            said_words = _said_beside(request, words, alias)
+            if said_words and not any(_disclaimed(spoken, i, i + span) for i in at):
+                if not all(same_word(w, set(value)) for w in said_words[0]):
                     return True
             continue
+        if nested and raw.strip().lower() not in _NULL_VALUES and any(_wants_none(spoken, i, span) for i in at):
+            return True
         if any(_disclaimed(spoken, i, i + span) for i in at):
             continue
         if not nested and not any(_names_a_value(spoken, i, span) for i in at):
@@ -1953,8 +2091,56 @@ def field_clash(prod: "Product", request: str) -> bool:
             ):
                 continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
+            said_words = _said_beside(request, words, alias)
+            if said_words and any(all(same_word(w, set(value)) for w in found) for found in said_words):
+                continue
             return True
     return False
+
+
+def _wants_none(spoken: list[str], start: int, span: int) -> bool:
+    """True when the shopper says the field must be empty: no, none, nil or without right at its name."""
+
+    before = " ".join(spoken[max(0, start - 2) : start])
+    after = " ".join(spoken[start + span : start + span + 4])
+    around = " ".join(spoken[max(0, start - 4) : start + span + 5])
+    if re.search(r"\b(?:preference|prefer|matter|matters|care|fussed|mind|any|either|whatever|rather)\b", around):
+        return False
+    return bool(re.search(r"\b(?:no|without|zero)$", before) or re.search(r"^(?:\w+\s+)?(?:nil|none|zero)\b", after))
+
+
+_RANGE_VALUE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*(?:~|-|–|to)\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*$", re.I)
+
+
+def _said_beside(request: str, words: list[str], before: bool = False) -> list[list[str]]:
+    """Content words the shopper put right after a field name, one list per place it is said."""
+
+    found: list[list[str]] = []
+    for clause in re.split(r"[,.;:!?\n()]+", str(request or "").lower()):
+        bits = _WORD.findall(clause)
+        if not bits:
+            continue
+        present = [w for w in words if same_word(w, set(bits))]
+        if not present or len(present) < max(1, len(words) - 1):
+            continue
+        marks = [i for i, bit in enumerate(bits) if same_word(present[-1], {bit})]
+        if not marks:
+            continue
+        for i in marks:
+            after = [
+                bit
+                for bit in bits[i + 1 : i + 6]
+                if bit not in _NOISE and bit not in _POLITE and bit not in _CHATTER and bit not in _STORY_WORDS and len(bit) > 1
+            ][:3]
+            if before:
+                after = [
+                    bit
+                    for bit in bits[max(0, i - 3) : i]
+                    if bit not in _NOISE and bit not in _POLITE and bit not in _CHATTER and bit not in _STORY_WORDS and len(bit) > 1
+                ][-2:] + after
+            if after:
+                found.append(after)
+    return found
 
 
 def _names_a_value(spoken: list[str], start: int, span: int) -> bool:
@@ -2003,7 +2189,37 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text).lower())
 
 
-def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
+_KIN_GROUPS = (
+    frozenset({"cpu", "processor", "chipset"}),
+    frozenset({"color", "colour", "finish", "shade"}),
+)
+_CONDITION_WORDS = (
+    ("refurbished", re.compile(r"\b(?:refurbished|refurb|renewed|reconditioned)\b")),
+    ("used", re.compile(r"\b(?:used|second\s*hand|2nd\s*hand|pre[\s-]?owned)\b")),
+    ("new", re.compile(r"\b(?:new|brand\s*new|brandnew|unused|sealed)\b")),
+)
+
+
+def condition_bucket(text: str) -> str | None:
+    low = " ".join(str(text or "").lower().split())
+    for name, pattern in _CONDITION_WORDS:
+        if pattern.search(low):
+            return name
+    return None
+
+
+
+def _kin_words(words: set[str]) -> set[str]:
+    """The spoken words plus the field names that mean the same part."""
+
+    out = set(words)
+    for group in _KIN_GROUPS:
+        if any(same_word(w, group) for w in words):
+            out |= group
+    return out
+
+
+def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str] | None = None) -> str:
     """yes, no, or unsure for one stated trait, read from the named fields of the listing.
 
     A field whose name is said in the trait decides it. Without such a field the
@@ -2014,7 +2230,7 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
     say = [w for w in content_words(f"{prop} {value}" if has_prop else claim) if w not in _PROCESS_WORDS]
     if not say:
         return "yes"
-    sayset = set(say)
+    sayset = _kin_words(set(say))
     either = bool(re.search(r"\bor\b", claim, re.I))
     named = False
     pairs = field_pairs(prod)
@@ -2025,6 +2241,10 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
         if not key_words or not all(same_word(w, sayset) for w in key_words):
             continue
         rest = [w for w in say if not same_word(w, set(key_words)) and w not in noun and w not in _GENERIC_KEY]
+        if has_prop:
+            spoken_value = [w for w in content_words(value) if w not in _PROCESS_WORDS and w not in noun and w not in _GENERIC_KEY]
+            if spoken_value:
+                rest = spoken_value
         if not rest:
             continue
         named = True
@@ -2035,6 +2255,21 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
             return "yes"
     if named:
         return "no"
+    if has_prop:
+        prop_set = {w for w in content_words(re.sub(r"[_\-]+", " ", prop)) if w not in noun and w not in _GENERIC_KEY}
+        for key in getattr(prod, "nulls", ()):
+            if populated is not None and key not in populated:
+                continue
+            key_words = [w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun]
+            if key_words and all(same_word(w, prop_set) for w in key_words):
+                return "no"
+    wanted = condition_bucket(" ".join(say)) if len(say) <= 2 else None
+    if wanted:
+        for key, raw in pairs:
+            if re.sub(r"[_\-]+", " ", key).lower().strip() == "condition":
+                have_bucket = condition_bucket(raw)
+                if have_bucket:
+                    return "yes" if have_bucket == wanted else "no"
     blob: set[str] = set()
     flat = ""
     for _key, raw in pairs:
@@ -2051,7 +2286,7 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
 def claim_named(prod: "Product", claim: str, noun: set[str]) -> bool:
     """True when some named field of the listing is the one the trait speaks about."""
 
-    sayset = {w for w in content_words(claim.replace(":", " ")) if w not in _PROCESS_WORDS}
+    sayset = _kin_words({w for w in content_words(claim.replace(":", " ")) if w not in _PROCESS_WORDS})
     for key, _raw in field_pairs(prod):
         key_words = [
             w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun
@@ -2244,7 +2479,7 @@ def requirement_status(prod: "Product", line: "Line") -> str:
 
 
 _HINT_RE = re.compile(
-    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
+    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is|in(?=\s+(?:an?\s+|the\s+)?\w+\s+(?:finish|colou?r|material))|running|powered\s+by|made\s+of|made\s+from|including|containing|equipped\s+with|fitted\s+with|comes?\s+with|finished\s+in)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
     re.I,
 )
 
@@ -2264,12 +2499,16 @@ def request_hints(request: str, noun: str | None) -> list[str]:
         return found
 
     def take(tail: str) -> None:
-        tail = tail.split(",")[0]
+        tail = re.split(r",|\b(?:and|plus|but)\b", tail)[0]
         if bound_kind(tail) or re.match(r"\s*(?:no|not|none|nil|without|zero)\b", tail, re.I):
             return
         if re.search(r"\d", tail) and re.search(r"\b(?:better|more|less|under|over|least|most|up|below|above)\b", tail, re.I):
             return
-        words = [w for w in content_words(tail) if w not in _PROCESS_WORDS and w not in _NOISE and w not in _POLITE][:4]
+        words = [
+            w
+            for w in (x.lower() for x in _WORD.findall(tail))
+            if (w.isdigit() or w in content_words(w)) and w not in _PROCESS_WORDS and w not in _NOISE and w not in _POLITE
+        ][:5]
         if not words or (len(words) == 1 and (words[0].isdigit() or len(words[0]) < 4)):
             return
         if any(w in _CHATTER or w in _TALK for w in words):
@@ -2278,18 +2517,20 @@ def request_hints(request: str, noun: str | None) -> list[str]:
         if phrase not in found:
             found.append(phrase)
 
+    listed = len(re.findall(r"\b\d+\s*x\s", request)) >= 2
     for sentence in _sentence_parts(request):
         if _processish(sentence):
             continue
         for match in _HINT_RE.finditer(sentence):
-            if same_word(noun, tokens(sentence[: match.start()])):
+            before = re.split(r"\b\d{1,2}\s+(?:x\s+)?(?=[A-Za-z])", sentence[: match.start()])[-1]
+            if same_word(noun, tokens(before)):
                 take(match.group(1))
         clauses = sentence.split(",")
         for index, clause in enumerate(clauses[:-1]):
             if same_word(noun, tokens(clause)) and not _HINT_RE.search(clause):
                 take(clauses[index + 1])
         wanted = re.match(r"\W*(?:i\s+(?:want|need|would\s+like)|give\s+me|make\s+it|i'd\s+like)\s+(.*)", sentence, re.I)
-        if wanted and not same_word(noun, tokens(wanted.group(1))):
+        if wanted and not listed and not same_word(noun, tokens(wanted.group(1))):
             take(wanted.group(1))
     return found[:3]
 
@@ -2379,7 +2620,7 @@ def model_room(elapsed: float, timeout: float, *, closing: bool) -> bool:
 
 
 def _sentence_parts(text: str) -> list[str]:
-    return [part.strip() for part in re.split(r"[\n.!?]+", str(text or "")) if part.strip()]
+    return [part.strip() for part in re.split(r"[\n!?]+|\.(?=\s|$)", str(text or "")) if part.strip()]
 
 
 def _negated(sentence: str, start: int) -> bool:
@@ -2439,6 +2680,69 @@ def _processish(sentence: str) -> bool:
     return len(marked) * 2 >= len(words)
 
 
+_LIST_ITEM = re.compile(r"(?:^|[,;.]|\b(?:then|and|plus|also|get\s+me|order|need|want|buy|add)\s)\s*(\d{1,2})\s*(x\s+)?(?=[A-Za-z])", re.I)
+_LIST_CUT = re.compile(
+    r"[,;:.()]|\b(?:with|where|that|that's|which|whose|in|on|from|running|having|has|for|by|at|and\s+\d|then|plus|to\s+go|if|so|but)\b",
+    re.I,
+)
+_LIST_SKIP = frozenset("usd cents cent pennies penny dollars dollar messages message steps step replies turns kids children years minutes hours days pm am".split())
+
+
+_LIST_FILL = frozenset("piece pieces item items set sets pair pairs unit units".split())
+_LIST_JOIN = frozenset({"of", "and"})
+
+
+def _counted_phrase(head: str) -> str:
+    """Product words of a counted entry; 'piece of hardware' and 'chest of drawers' keep their nouns."""
+
+    words = [w.lower() for w in _WORD.findall(head) if not w.isdigit()]
+    while words and (words[0] in _NOISE and words[0] not in _LIST_JOIN or words[0] in _LIST_FILL and len(words) > 2 and words[1] == "of"):
+        words.pop(0)
+        if words and words[0] == "of":
+            words.pop(0)
+    while words and (words[-1] in _LIST_FILL and len(words) > 1 or words[-1] in _NOISE or words[-1] in _LIST_JOIN):
+        words.pop()
+    kept: list[str] = []
+    for word in words:
+        if word in _PROCESS_WORDS or (word in _NOISE and word not in _LIST_JOIN):
+            break
+        kept.append(word)
+        if len(kept) >= 5:
+            break
+    while kept and kept[-1] in _LIST_JOIN:
+        kept.pop()
+    return _usable_phrase(kept) if kept else ""
+
+
+def list_items(text: str) -> list[tuple[str, int]]:
+    """Counted product phrases like '3 x widget with a blue finish'."""
+
+    found: list[tuple[str, int]] = []
+    raw = str(text or "")
+    marked = bool(re.search(r"\b\d{1,2}\s*x\s+[A-Za-z]", raw, re.I))
+    for match in _LIST_ITEM.finditer(raw):
+        count = int(match.group(1))
+        if count < 1:
+            continue
+        tail = raw[match.end() : match.end() + 90]
+        head = _LIST_CUT.split(tail, maxsplit=1)[0]
+        first = (_WORD.findall(head) or [""])[0].lower()
+        if first in _LIST_SKIP or first in _NOISE and first not in ("one",):
+            continue
+        before = raw[max(0, match.start() - 14) : match.start() + 1].lower()
+        if re.search(r"\b(?:over|than|under|above|below|about|around|least|most|only|just|every|past|after)\s*$", before):
+            continue
+        phrase = _counted_phrase(head)
+        if not phrase or any(word in _LIST_SKIP or word in _PROCESS_WORDS for word in phrase.split()):
+            continue
+        found.append((phrase, count))
+    if not found:
+        return []
+    if marked or len(found) >= 2:
+        return found
+    return found if re.search(r"\b(?:get\s+me|order|buy|add|i'?d\s+like|looking\s+for|i\s+need|i\s+want)\s+\d", raw, re.I) else []
+
+
 def fallback_extract(query: str) -> dict[str, Any]:
     """Product phrase from an intent sentence, skipping chit-chat and process lines."""
 
@@ -2466,6 +2770,24 @@ def fallback_extract(query: str) -> dict[str, Any]:
                 "anchored": False,
                 "from_model": False,
             }
+    counted = list_items(raw)
+    if counted:
+        names: list[str] = []
+        counts: list[int] = []
+        for phrase, count in counted:
+            if phrase not in names:
+                names.append(phrase)
+                counts.append(count)
+        return {
+            "item": names[0],
+            "attributes": [],
+            "quantity": counts[0],
+            "budget": find_budget(raw),
+            "lines": names,
+            "counts": counts,
+            "anchored": True,
+            "from_model": False,
+        }
     best = ""
     best_score = -1
     anchored = False
@@ -2543,9 +2865,6 @@ def parse_extract(obj: Any, query: str) -> dict[str, Any]:
         if budget < 50:
             base_budget = base.get("budget")
             budget = base_budget if isinstance(base_budget, int) and base_budget >= 50 else None
-    if item and base.get("anchored") and base.get("item"):
-        if not (set(content_words(item)) & set(content_words(str(base["item"])))):
-            item = str(base["item"])
     also = obj.get("also") if isinstance(obj.get("also"), str) else ""
     also = short_phrase(also, 3)
     if not phrase_ok(also):
@@ -2885,12 +3204,13 @@ def default_plan(query: str) -> dict[str, Any]:
     if not lines and phrase_ok(str(extracted.get("item") or "")):
         lines = [str(extracted["item"])]
     items = []
-    for phrase in lines:
+    counts = extracted.get("counts") or []
+    for index, phrase in enumerate(lines):
         items.append(
             {
                 "label": phrase[:60] or "item",
                 "musts": [],
-                "qty": 1,
+                "qty": counts[index] if index < len(counts) and extracted["lines"] else 1,
                 "queries": [phrase],
             }
         )
@@ -3088,6 +3408,26 @@ def _cell(text: str) -> Any:
     return raw
 
 
+def table_cells(text: Any) -> dict[str, str] | None:
+    """Parse a 'name=value; name=value' attribute table into fields."""
+
+    if not isinstance(text, str) or text.count("=") < 2 or ";" not in text:
+        return None
+    cells: dict[str, str] = {}
+    for part in text.split(";"):
+        piece = part.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            return None
+        key, value = piece.split("=", 1)
+        key = key.strip()
+        if not key or len(key) > 40:
+            return None
+        cells[key] = value.strip()
+    return cells if len(cells) >= 2 else None
+
+
 def pair_row(text: str) -> dict[str, Any] | None:
     """Parse one 'key: value | key: value' record. Return None when it has no id."""
 
@@ -3102,7 +3442,8 @@ def pair_row(text: str) -> dict[str, Any] | None:
         key = key.strip()
         if not key:
             return None
-        row[key] = _cell(value)
+        cells = table_cells(value.strip())
+        row[key] = cells if cells else _cell(value)
     if row_id(row) is None:
         return None
     return row
@@ -3317,6 +3658,24 @@ def shorten_query(text: str, level: int) -> str:
     return phrase if phrase_ok(phrase) else parts[-1]
 
 
+_STEPS_RE = re.compile(r"\b(\d{1,3})\s+(?:more\s+)?(?:steps|actions|moves|tool\s+calls)\b", re.I)
+_STEPS_CTX = re.compile(r"\b(?:you|get|got|have|has|allowed|limit|budget|most|more|within|total|altogether|only|exactly|up\s+to)\b", re.I)
+
+
+def stated_steps(text: str) -> int | None:
+    """The step count the shopper names as a limit, when one is named plainly."""
+
+    found: list[int] = []
+    for sentence in _sentence_parts(text or ""):
+        if not _STEPS_CTX.search(sentence):
+            continue
+        for match in _STEPS_RE.finditer(sentence):
+            count = int(match.group(1))
+            if count >= 8:
+                found.append(count)
+    return min(found) if found else None
+
+
 class Session:
     def __init__(self, problem_data: dict[str, Any]) -> None:
         env = problem_data.get("environment") if isinstance(problem_data, dict) else {}
@@ -3331,6 +3690,9 @@ class Session:
             self.max_steps = int(policy.get("max_steps") or 30)
         except (TypeError, ValueError):
             self.max_steps = 30
+        said = stated_steps(self.query)
+        if said is not None and said < self.max_steps:
+            self.max_steps = said
         if self.max_steps < 1:
             self.max_steps = 1
         self.opening = policy.get("opening")
@@ -3872,7 +4234,7 @@ class Session:
         parsed = None
         attempts = 0
         for lane in ("light", "heavy"):
-            if attempts >= 2 or not self.budget.allow("extract"):
+            if attempts >= 2 or self._capped() or not self.budget.allow("extract"):
                 break
             client = CLIENTS[lane]
             if not model_room(self._elapsed(), float(client.timeout), closing=False):
@@ -3882,6 +4244,7 @@ class Session:
                 json_data={"model": MODELS[lane], "messages": messages, "temperature": 0},
             )
             self.budget.hit("extract")
+            self.calls += 1
             attempts += 1
             content = (message_of(data).get("content") if data else "") or ""
             if not extract_reply_usable(content):
@@ -4032,9 +4395,27 @@ class Session:
         picked = [s for s in pieces if noun and same_word(noun, tokens(s))]
         return ". ".join(picked)
 
+    def _shared_traits(self) -> list[str]:
+        """A brand that applies across every line, in a sentence that names no single item."""
+
+        if len(self.lines) < 2:
+            return []
+        nouns = [self._core_word(line) for line in self.lines]
+        found: list[str] = []
+        for sentence in _sentence_parts(self.query):
+            if _processish(sentence) or any(noun and same_word(noun, tokens(sentence)) for noun in nouns):
+                continue
+            for trait in parse_traits(sentence):
+                prop, value = split_constraint(trait)
+                plain = _plain_trait(trait)
+                if plain and prop.lower().split()[-1:] == ["brand"] and len(prop.split()) <= 2 and plain not in found:
+                    found.append(plain)
+        return found
+
     def _attach_requirements(self) -> None:
         """Numeric caps and stated traits from the request. A raw brief is not a query."""
 
+        shared = self._shared_traits()
         if self.plan.get("from_model"):
             for line in self.lines:
                 raw_musts = list(line.musts)
@@ -4044,9 +4425,15 @@ class Session:
                 for bound in parse_bounds(self.query):
                     if not bound.prop or bound.prop in _PRICE_WORDS:
                         line.bounds.append(bound)
+                for bound in parse_bounds(self._line_text(line)):
+                    if bound.prop and bound.prop not in _PRICE_WORDS:
+                        line.bounds.append(bound)
                 for trait in parse_traits(self._line_text(line)):
                     plain = _plain_trait(trait)
                     if plain and plain not in line.musts:
+                        line.musts.append(plain)
+                for plain in shared:
+                    if plain not in line.musts and not any(split_constraint(m)[0].lower() == split_constraint(plain)[0].lower() for m in line.musts):
                         line.musts.append(plain)
                 line.hard_musts = list(line.musts)
             for line in self.lines:
@@ -4072,6 +4459,9 @@ class Session:
             for trait in parse_traits(blob):
                 if usable_must(trait) and trait not in line.musts:
                     line.musts.append(trait)
+            for plain in shared:
+                if plain not in line.musts and not any(split_constraint(m)[0].lower() == split_constraint(plain)[0].lower() for m in line.musts):
+                    line.musts.append(plain)
             if len(self.lines) == 1:
                 for attr in self.attributes:
                     text = str(attr).strip()
@@ -4937,7 +5327,7 @@ class Session:
         room = 9 if self.strict else 5
         if line.open_at < len(line.opens) or line.extra_opens >= room or self.max_steps - self.step <= 10:
             return
-        stated = bool(line.hard_musts or line.musts or line.hints)
+        stated = bool(line.hard_musts or line.musts or self._live_hints(line))
         if not stated:
             return
         queued = {pid for _, pid in line.opens}
@@ -5058,7 +5448,7 @@ class Session:
 
         blob = set(prod.tokens)
         count = 0
-        for hint in line.hints:
+        for hint in self._live_hints(line):
             if not all(same_word(word, blob) for word in content_words(hint)):
                 count += 1
         if field_clash(prod, self.query):
@@ -5116,9 +5506,40 @@ class Session:
         theirs -= _PROCESS_WORDS
         return any(same_word(word, shown) for word in theirs)
 
+    def _field_vocab(self, line: Line) -> set[str]:
+        """Words of the field names and field values the catalog shows for this line, once any listing has fields."""
+
+        pool = [item for item in line.pool.values() if item.from_search or not item.anchor]
+        signature = (len(pool), sum(len(item.nested) for item in pool))
+        cached = line.vocab_cache
+        if cached is None or cached[0] != signature:
+            vocab: set[str] = set()
+            for item in pool:
+                for key, raw in item.nested.items():
+                    vocab |= tokens(re.sub(r"[_\-]+", " ", str(key)))
+                    if isinstance(raw, str) and len(raw) <= 60:
+                        vocab |= tokens(raw)
+            cached = (signature, vocab)
+            line.vocab_cache = cached
+        return cached[1]
+
+    def _live_hints(self, line: Line) -> list[str]:
+        """Spoken traits that name something the catalog has a field for. Story words are dropped once fields are visible."""
+
+        vocab = self._field_vocab(line)
+        if not vocab:
+            return list(line.hints)
+        noun = self._core_word(line)
+        kept: list[str] = []
+        for hint in line.hints:
+            words = [w for w in content_words(hint) if w != noun and w not in _PROCESS_WORDS]
+            if re.search(r"\d", hint) or condition_bucket(hint) or any(same_word(w, vocab) for w in words):
+                kept.append(hint)
+        return kept
+
     def _claims(self, line: Line) -> list[str]:
         found: list[str] = []
-        for text in list(line.hard_musts) + list(line.musts) + list(line.hints):
+        for text in list(line.hard_musts) + list(line.musts) + self._live_hints(line):
             if not isinstance(text, str) or not text.strip() or text in found or bound_kind(text):
                 continue
             found.append(text)
@@ -5130,13 +5551,17 @@ class Session:
 
     def _claim_states(self, prod: Product, line: Line) -> list[tuple[str, str]]:
         claims = self._claims(line)
-        signature = (id(line), len(prod.nested), len(prod.shorts), len(prod.texts), tuple(claims))
+        signature = (id(line), len(prod.nested), len(prod.shorts), len(prod.texts), tuple(claims), len(self.seen))
         cached = prod.claim_cache.get(signature)
         if cached is None:
             noun = self._noun_set(line)
-            cached = [(claim, claim_state(prod, claim, noun)) for claim in claims]
+            populated = {key for item in self.seen_products() for key in item.shorts}
+            cached = [(claim, claim_state(prod, claim, noun, populated)) for claim in claims]
             prod.claim_cache = {signature: cached}
         return cached
+
+    def seen_products(self) -> list[Product]:
+        return [item for other in self.lines for item in other.pool.values()]
 
     def _claim_clash(self, prod: Product, line: Line) -> bool:
         return any(state == "no" for _claim, state in self._claim_states(prod, line))
@@ -5145,29 +5570,75 @@ class Session:
         noun = self._noun_set(line)
         return any(claim_named(prod, claim, noun) for prod in line.pool.values() if prod.nested)
 
+    def _text_shows(self, prod: Product, line: Line, claim: str) -> bool:
+        """True when every content word of the trait appears somewhere in the listing's own text."""
+
+        noun = self._noun_set(line)
+        _prop, value = split_constraint(claim)
+        words = [w for w in content_words(value or claim) if w not in _PROCESS_WORDS and w not in noun and w not in _GENERIC_KEY]
+        return bool(words) and all(same_word(w, prod.tokens) for w in words)
+
+    def _loose_open(self, prod: Product, line: Line) -> list[str]:
+        """Stated traits the listing neither shows in a field nor names anywhere in its text."""
+
+        silent = [
+            claim
+            for claim, state in self._claim_states(prod, line)
+            if state != "yes" and not self._text_shows(prod, line, claim)
+        ]
+        for bound in line.bounds:
+            if bound.prop and bound_status(prod, bound) != "yes":
+                silent.append(f"{bound.prop}: {bound.kind} {bound.number:g}")
+        return silent
+
+    def _fully_shown(self, line: Line) -> bool:
+        """True when some listing of the line is stocked, fits, and shows every stated trait."""
+
+        key = (self.step, len(line.pool), len(line.blocked))
+        cached = line.full_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        found = False
+        for item in line.pool.values():
+            if item.stock is False or item.id in line.blocked:
+                continue
+            states = self._claim_states(item, line)
+            if not states or any(state == "no" for _claim, state in states) or self._loose_open(item, line):
+                continue
+            if self._qualifies(item, line):
+                found = True
+                break
+        line.full_cache = (key, found)
+        return found
+
     def _strict_ok(self, prod: Product, line: Line) -> bool:
-        """With a plain-refusal request, every stated trait must be shown by the listing's own fields."""
+        """With a plain-refusal request, no stated trait may be contradicted by the listing's own fields.
+
+        A trait the listing is silent on counts once the listing has been read, but only while no
+        other listing of the line shows every trait."""
 
         if not self.strict:
             return True
         states = self._claim_states(prod, line)
-        if not states:
+        if any(bound.prop and bound_status(prod, bound) == "no" for bound in line.bounds):
+            return False
+        if not states and not any(bound.prop for bound in line.bounds):
             return True
         if any(state == "no" for _claim, state in states):
             return False
-        if self.inspect and not prod.opened and not prod.nested:
+        if not line.hard_musts and not line.musts and not any(bound.prop for bound in line.bounds):
             return False
-        if not line.hard_musts and not line.musts:
+        silent = self._loose_open(prod, line)
+        if not silent:
+            return True
+        if self.inspect and not prod.nested:
             return False
-        looked = sum(1 for item in line.pool.values() if item.nested)
-        for claim, state in states:
-            if state == "yes":
-                continue
-            if claim in line.hard_musts or claim in line.musts:
+        if self.inspect and sum(1 for item in line.pool.values() if item.nested) < 3:
+            return False
+        for claim in silent:
+            if self._slot_known(line, claim):
                 return False
-            if self._slot_known(line, claim) or (looked < 3 and self.inspect):
-                return False
-        return True
+        return not self._fully_shown(line)
 
     def _cleared(self, prod: Product, line: Line) -> bool:
         """The last look before a listing goes into the cart."""
@@ -5197,7 +5668,7 @@ class Session:
     def _slot_clash(self, prod: Product, line: Line) -> bool:
         """A field the request spells a value for holds another value here, as the catalog shows it."""
 
-        pool = [item for item in line.pool.values() if item.from_search or not item.anchor]
+        pool = [item for other in self.lines for item in other.pool.values() if item.from_search or not item.anchor]
         signature = (len(pool), sum(len(item.nested) + len(item.shorts) for item in pool), self.query)
         cached = line.slot_cache
         if cached is None or cached[0] != signature:
@@ -5428,6 +5899,20 @@ class Session:
 
     def _confirmed(self, line: Line) -> bool:
         return any(self._plausible(prod, line) and self._qualifies(prod, line) for prod in line.pool.values())
+
+    def _paged_enough(self, line: Line) -> bool:
+        """With a plain-refusal request, keep paging a few more pages until some listing shows every stated trait."""
+
+        if not self._confirmed(line):
+            return False
+        if not self.strict or line.pages_fetched >= 4 or not self._claims(line):
+            return True
+        for item in line.pool.values():
+            if item.stock is False or item.id in line.blocked or not self._qualifies(item, line):
+                continue
+            if all(state == "yes" or self._text_shows(item, line, claim) for claim, state in self._claim_states(item, line)):
+                return True
+        return False
 
     def _search_settled(self, line: Line) -> bool:
         if self._time_low() or self.endgame:
@@ -5878,27 +6363,51 @@ class Session:
         """The shopper's own words about the item, ahead of the product name."""
 
         noun = self._core_word(line)
-        spoken = [split_constraint(must)[1] or must for must in line.musts] + list(line.hints)
+        spoken = [split_constraint(must)[1] or must for must in line.musts] + self._live_hints(line)
+        vocab = self._field_vocab(line)
         for phrase in spoken:
-            words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS][:3]
+            words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS]
+            if vocab:
+                words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w) or condition_bucket(w)]
+            words = words[:3]
             if words and noun:
                 query = " ".join(words + [noun])
                 if query not in line.phrasing_tried:
                     return query
+        base = (line.base_query or line.label or "").strip()
+        if noun and base and len(base.split()) <= 4:
+            for phrase in spoken:
+                words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS and w not in _GENERIC_KEY]
+                if vocab:
+                    words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w) or condition_bucket(w)]
+                for word in words[:2]:
+                    query = f"{base} {word}"
+                    if query not in line.phrasing_tried and word not in tokens(base):
+                        return query
         return ""
 
     def _hint_gap(self, line: Line) -> bool:
         """True while no listing shows what the shopper asked for and a wording using it is untried."""
 
         query = self._hint_query(line)
-        if not query or not line.pool or line.hint_tries >= 2:
+        if not query or not line.pool or line.hint_tries >= 3:
             return False
         return not any(
             prod.stock is not False
             and requirement_status(prod, line) == "yes"
             and self._unmet(prod, line) == 0
+            and self._plausible(prod, line)
+            and self._named_in_fields(prod, line)
             for prod in line.pool.values()
         )
+
+    def _named_in_fields(self, prod: Product, line: Line) -> bool:
+        """The listing's own short fields carry the product word of this line."""
+
+        noun = self._core_word(line)
+        if not noun or not prod.shorts:
+            return True
+        return same_word(noun, tokens(" ".join(str(v) for v in prod.shorts.values())))
 
     def _advance_phrasing(self, line: Line) -> bool:
         current = line.query
@@ -5990,6 +6499,7 @@ class Session:
         fresh = [prod.id for prod in found if prod.id not in before]
         if found:
             line.seen_any = True
+            line.tool_hits = True
         for prod in found:
             self._follow(line, prod, 0)
         cursor, present = cursor_value(obs)
@@ -6004,7 +6514,7 @@ class Session:
                 and self._advance_phrasing(line)
             ):
                 return
-        if self._confirmed(line) and (line.pages_fetched >= 2 or line.paging == "none"):
+        if self._paged_enough(line) and (line.pages_fetched >= 2 or line.paging == "none"):
             wider = self._wants_cheap() or self._hint_gap(line)
             if wider and not self._time_low() and not self.endgame and self._advance_phrasing(line):
                 return
@@ -6016,8 +6526,9 @@ class Session:
                 line.cursor = None
                 line.page = line.page_start
                 return
-            if line.tool_index + 1 < len(self.search_tools) and not line.seen_any:
+            if line.tool_index + 1 < len(self.search_tools) and not line.seen_any and not line.tool_hits:
                 line.tool_index += 1
+                line.tool_hits = False
                 line.reformulations = 0
                 line.mode_index = 0
                 line.query = line.base_query
@@ -6033,7 +6544,7 @@ class Session:
         token = cursor.strip() if isinstance(cursor, str) else ""
         token_or_none = token if present else None
         look_further = page_further(line.pages_fetched, token_or_none) or keep_paging(
-            self._confirmed(line), token_or_none
+            self._paged_enough(line), token_or_none
         )
         if line.pages_fetched >= 8:
             self._halt_search(line)
@@ -6045,7 +6556,7 @@ class Session:
         elif line.paging == "page":
             if not fresh:
                 self._halt_search(line)
-            elif line.page is not None and (line.pages_fetched < 2 or not self._confirmed(line)):
+            elif line.page is not None and (line.pages_fetched < 2 or not self._paged_enough(line)):
                 jump = next_offset(obs, line.page, len(rows))
                 line.page = jump if jump is not None else line.page + 1
             else:
@@ -6093,6 +6604,8 @@ class Session:
         rows = shallow_rows(obs)
         if not rows and isinstance(obs, dict) and row_id(obs):
             rows = [obs]
+        if not rows and isinstance(obs, dict):
+            rows = [row for row in (pair_row(value) for value in obs.values()) if row]
         for row in rows:
             prod = self._merge_row(row, "open")
             if prod is None:
@@ -6506,6 +7019,8 @@ class Session:
         if key:
             existing.title_key = key
         for key, value in row.items():
+            if value is None or (isinstance(value, str) and _nullish(value)):
+                existing.nulls.add(str(key))
             if isinstance(value, str) and not _ID_EXACT.fullmatch(value):
                 existing.texts.append(value)
                 existing.tokens |= tokens(value)

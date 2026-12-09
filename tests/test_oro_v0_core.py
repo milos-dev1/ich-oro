@@ -1389,7 +1389,7 @@ def test_the_model_call_ceiling_ends_optional_work():
     assert session.endgame is True
     assert time.monotonic() >= session.order_by
     assert line.paging_done is True
-    assert agent._CALL_CAP <= 36
+    assert agent._CALL_CAP <= 40
 
 
 def test_a_plan_that_already_names_every_argument_skips_the_model_fill():
@@ -1420,3 +1420,74 @@ def test_a_plain_refusal_request_is_not_met_by_a_listing_shown_only_for_a_loose_
     line.hard_musts = ["light effects: energy saving"]
     line.musts = list(line.hard_musts)
     assert session._strict_ok(prod, line) is True
+
+
+def _nested(**fields: str) -> agent.Product:
+    prod = agent.Product("p-aaaaaaaaaaaa")
+    prod.stock = True
+    for key, value in fields.items():
+        prod.nested[key.replace("__", " ")] = value
+        prod.texts.append(value)
+        prod.tokens |= agent.tokens(value)
+    return prod
+
+
+def test_field_clash_reads_ranges_partial_values_and_short_names():
+    wide = _nested(input_voltage="9v ~ 24 vdc")
+    assert agent.field_clash(wide, "a hub with 220v input voltage") is True
+    assert agent.field_clash(wide, "a hub with 12v input voltage") is False
+    origin = _nested(movement_country_origin="Mainland China")
+    assert agent.field_clash(origin, "watches whose movement country is China, please.") is False
+    other = _nested(movement_country_origin="Japan")
+    assert agent.field_clash(other, "watches whose movement country is China, please.") is True
+    system = _nested(operating_system="windows 10 pro")
+    assert agent.field_clash(system, "Mini PC running Chrome OS, pls.") is True
+    chrome = _nested(operating_system="chrome os")
+    assert agent.field_clash(chrome, "Mini PC running Chrome OS, pls.") is False
+
+
+def test_a_field_the_shopper_wants_empty_clashes_with_a_filled_one():
+    filled = _nested(dietary_needs="healthier choice")
+    empty = _nested(dietary_needs="none")
+    request = "meat with no dietary needs attached to it at all."
+    assert agent.field_clash(filled, request) is True
+    assert agent.field_clash(empty, request) is False
+
+
+def test_attribute_tables_and_string_details_become_fields():
+    cells = agent.table_cells("ac_adapter=yes; plug_type=cn; memory=8 gb")
+    assert cells == {"ac_adapter": "yes", "plug_type": "cn", "memory": "8 gb"}
+    row = agent.pair_row("item_id: p-aaaaaaaaaaaa | area: Mini PC | attributes_table: plug_type=cn; memory=8 gb")
+    assert row is not None and row["attributes_table"]["plug_type"] == "cn"
+
+
+def test_story_words_never_name_a_product():
+    assert agent.content_words("among the friday school mugs") == ["school", "mugs"]
+
+
+def test_stated_steps_reads_plain_allowance():
+    assert agent.stated_steps("You have 37 steps altogether to get this finished.") == 37
+    assert agent.stated_steps("I walked 20 steps to the shop and 30 steps back.") is None
+    assert agent.stated_steps("You've got 46 steps to do the lot... no more than that.") == 46
+    assert agent.stated_steps("No numbers here.") is None
+
+
+def test_counted_items_and_numeric_limits_are_read_from_plain_wording():
+    found = agent.list_items("Get me 1 chest of drawers from the shop, then 2 dust plugs with a lightning plug type.")
+    assert found == [("chest of drawers", 1), ("dust plugs", 2)]
+    assert agent.list_items("My 3 kids are loud and I have 37 steps.") == []
+    bound = agent.parse_bounds("a processor speed of 4.3 GHz at most")[0]
+    assert (bound.kind, bound.number, bound.prop) == ("max", 4.3, "processor speed")
+    assert [b for b in agent.parse_bounds("under 4450 cents in total") if b.prop] == []
+
+
+def test_choice_traits_and_condition_bucket():
+    assert agent.choice_traits("Pick light bulb colour from blue or warm white only.") == ["light bulb colour: blue or warm white"]
+    assert agent.choice_traits("Get me a kettle as soon as you can") == []
+    assert agent.condition_bucket("brand new") == "new"
+    assert agent.condition_bucket("Refurbished - grade A") == "refurbished"
+    prod = _product("p-aaaaaaaaaaaa", price=50, title="desktop")
+    prod.nested = {"condition": "brand new"}
+    assert agent.claim_state(prod, "refurbished", set()) == "no"
+    prod.nested = {"colour": "matte black"}
+    assert agent.claim_state(prod, "chrome finish", set()) == "no"
