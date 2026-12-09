@@ -5157,6 +5157,8 @@ class Session:
             return False
         if self.inspect and not prod.opened and not prod.nested:
             return False
+        if not line.hard_musts and not line.musts:
+            return False
         looked = sum(1 for item in line.pool.values() if item.nested)
         for claim, state in states:
             if state == "yes":

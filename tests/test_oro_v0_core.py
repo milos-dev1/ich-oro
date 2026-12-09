@@ -1406,3 +1406,17 @@ def test_a_comma_list_holding_the_stated_value_is_not_a_clash():
     other = agent.Product("p-bbbbbbbbbbbb")
     other.nested = {"light_effects": "colour-changing"}
     assert agent.field_clash(other, "I want lights with energy saving light effects") is True
+
+
+def test_a_plain_refusal_request_is_not_met_by_a_listing_shown_only_for_a_loose_trait():
+    session = _session("Nothing found? Just say so, and don't offer a substitute. Fairy lights, energy saving light effects.")
+    assert session.strict is True
+    prod = _product("p-aaaaaaaaaaaa", price=50, title="fairy lights")
+    prod.opened = True
+    prod.nested = {"light_effects": "energy saving"}
+    line = _stocked_line(session, prod, label="fairy lights")
+    line.hints = ["energy saving light effects"]
+    assert session._strict_ok(prod, line) is False
+    line.hard_musts = ["light effects: energy saving"]
+    line.musts = list(line.hard_musts)
+    assert session._strict_ok(prod, line) is True
