@@ -3187,6 +3187,26 @@ def _cell(text: str) -> Any:
     return raw
 
 
+def table_cells(text: Any) -> dict[str, str] | None:
+    """Parse a 'name=value; name=value' attribute table into fields."""
+
+    if not isinstance(text, str) or text.count("=") < 2 or ";" not in text:
+        return None
+    cells: dict[str, str] = {}
+    for part in text.split(";"):
+        piece = part.strip()
+        if not piece:
+            continue
+        if "=" not in piece:
+            return None
+        key, value = piece.split("=", 1)
+        key = key.strip()
+        if not key or len(key) > 40:
+            return None
+        cells[key] = value.strip()
+    return cells if len(cells) >= 2 else None
+
+
 def pair_row(text: str) -> dict[str, Any] | None:
     """Parse one 'key: value | key: value' record. Return None when it has no id."""
 
@@ -3201,7 +3221,8 @@ def pair_row(text: str) -> dict[str, Any] | None:
         key = key.strip()
         if not key:
             return None
-        row[key] = _cell(value)
+        cells = table_cells(value.strip())
+        row[key] = cells if cells else _cell(value)
     if row_id(row) is None:
         return None
     return row
@@ -6246,6 +6267,8 @@ class Session:
         rows = shallow_rows(obs)
         if not rows and isinstance(obs, dict) and row_id(obs):
             rows = [obs]
+        if not rows and isinstance(obs, dict):
+            rows = [row for row in (pair_row(value) for value in obs.values()) if row]
         for row in rows:
             prod = self._merge_row(row, "open")
             if prod is None:
