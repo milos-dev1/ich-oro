@@ -402,6 +402,7 @@ class Line:
         self.synonym = ""
         self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
         self.vocab_cache: tuple[Any, set[str]] | None = None
+        self.full_cache: tuple[Any, bool] | None = None
         self.extra_opens = 0
 
 
@@ -1932,7 +1933,15 @@ def field_clash(prod: "Product", request: str) -> bool:
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
         if not words or (len(words) == 1 and (len(words[0]) < 4 or words[0] in _NOISE)):
             continue
+        alias = False
         spans = _key_windows(spoken, words)
+        if not spans and len(words) >= 2:
+            short = "".join(w[0] for w in words)
+            if 2 <= len(short) <= 4 and short not in _NOISE:
+                spans = _key_windows(spoken, [short])
+                if spans:
+                    words = [short]
+                    alias = True
         at = [i for i, _ in spans]
         if not at:
             continue
@@ -1941,16 +1950,34 @@ def field_clash(prod: "Product", request: str) -> bool:
         if not value or raw.strip().lower() in _FLAG_VALUES:
             continue
         if any(char.isdigit() for char in raw):
-            # One number held by the listing against a different number spoken next to the field name.
+            # A number or a numeric range held by the listing against another number spoken next to the field name.
             held = set(re.findall(r"\d+(?:\.\d+)?", raw))
-            if len(held) != 1 or re.search(r"[-–]|\bto\b", raw):
+            span_raw = _RANGE_VALUE.match(raw)
+            if span_raw:
+                low_end, high_end = sorted((float(span_raw.group(1)), float(span_raw.group(2))))
+            elif len(held) == 1 and not re.search(r"[-–~]|\bto\b", raw):
+                low_end = high_end = float(next(iter(held)))
+            else:
+                held = set()
+            decided = False
+            if held:
+                for i in at:
+                    window = " ".join(spoken[max(0, i - 5) : i + span + 5])
+                    if re.search(r"\b(?:least|most|better|more|less|under|over|above|below|upto|max|min|up|plus|minimum|maximum)\b", window):
+                        continue
+                    said = {float(n) for n in re.findall(r"\d+(?:\.\d+)?", window)}
+                    if said:
+                        decided = True
+                        if not any(low_end - 1e-9 <= n <= high_end + 1e-9 for n in said):
+                            return True
+            if decided:
                 continue
-            for i in at:
-                window = " ".join(spoken[max(0, i - 5) : i + span + 5])
-                if re.search(r"\b(?:least|most|better|more|less|under|over|above|below|upto|max|min|up|plus|minimum|maximum)\b", window):
-                    continue
-                said = set(re.findall(r"\d+(?:\.\d+)?", window))
-                if said and held.isdisjoint(said):
+            letters = [w for w in value if w.isalpha() and len(w) >= 4 and w not in _FUNCTION_WORDS]
+            if not letters or any(same_word(w, heard) for w in letters):
+                continue
+            said_words = _said_beside(request, words, alias)
+            if said_words and not any(_disclaimed(spoken, i, i + span) for i in at):
+                if not all(same_word(w, set(value)) for w in said_words[0]):
                     return True
             continue
         if any(_disclaimed(spoken, i, i + span) for i in at):
@@ -1965,8 +1992,42 @@ def field_clash(prod: "Product", request: str) -> bool:
             ):
                 continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
+            said_words = _said_beside(request, words, alias)
+            if said_words and any(all(same_word(w, set(value)) for w in found) for found in said_words):
+                continue
             return True
     return False
+
+
+_RANGE_VALUE = re.compile(r"^\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*(?:~|-|–|to)\s*(\d+(?:\.\d+)?)\s*[a-z]*\s*$", re.I)
+
+
+def _said_beside(request: str, words: list[str], before: bool = False) -> list[list[str]]:
+    """Content words the shopper put right after a field name, one list per place it is said."""
+
+    found: list[list[str]] = []
+    for clause in re.split(r"[,.;:!?\n()]+", str(request or "").lower()):
+        bits = _WORD.findall(clause)
+        if not bits:
+            continue
+        marks = [i for i, bit in enumerate(bits) if same_word(words[-1], {bit})]
+        if not marks or not all(same_word(w, set(bits)) for w in words):
+            continue
+        for i in marks:
+            after = [
+                bit
+                for bit in bits[i + 1 : i + 6]
+                if bit not in _NOISE and bit not in _POLITE and bit not in _CHATTER and bit not in _STORY_WORDS and len(bit) > 1
+            ][:3]
+            if before:
+                after = [
+                    bit
+                    for bit in bits[max(0, i - 3) : i]
+                    if bit not in _NOISE and bit not in _POLITE and bit not in _CHATTER and bit not in _STORY_WORDS and len(bit) > 1
+                ][-2:] + after
+            if after:
+                found.append(after)
+    return found
 
 
 def _names_a_value(spoken: list[str], start: int, span: int) -> bool:
@@ -5186,8 +5247,31 @@ class Session:
         noun = self._noun_set(line)
         return any(claim_named(prod, claim, noun) for prod in line.pool.values() if prod.nested)
 
+    def _fully_shown(self, line: Line) -> bool:
+        """True when some listing of the line is stocked, fits, and has every stated trait confirmed by its own fields."""
+
+        key = (self.step, len(line.pool), len(line.blocked))
+        cached = line.full_cache
+        if cached is not None and cached[0] == key:
+            return cached[1]
+        found = False
+        for item in line.pool.values():
+            if item.stock is False or item.id in line.blocked or not (item.opened or item.nested):
+                continue
+            states = self._claim_states(item, line)
+            if not states or any(state != "yes" for _claim, state in states):
+                continue
+            if self._qualifies(item, line):
+                found = True
+                break
+        line.full_cache = (key, found)
+        return found
+
     def _strict_ok(self, prod: Product, line: Line) -> bool:
-        """With a plain-refusal request, every stated trait must be shown by the listing's own fields."""
+        """With a plain-refusal request, no stated trait may be contradicted by the listing's own fields.
+
+        A trait the listing is silent on counts once the listing has been opened, but only while no
+        other listing of the line is confirmed on every trait."""
 
         if not self.strict:
             return True
@@ -5196,19 +5280,18 @@ class Session:
             return True
         if any(state == "no" for _claim, state in states):
             return False
-        if self.inspect and not prod.opened and not prod.nested:
-            return False
         if not line.hard_musts and not line.musts:
             return False
-        looked = sum(1 for item in line.pool.values() if item.nested)
+        if all(state == "yes" for _claim, state in states):
+            return True
+        if self.inspect and not prod.nested:
+            return False
+        if self.inspect and sum(1 for item in line.pool.values() if item.nested) < 3:
+            return False
         for claim, state in states:
-            if state == "yes":
-                continue
-            if claim in line.hard_musts or claim in line.musts:
+            if state != "yes" and self._slot_known(line, claim):
                 return False
-            if self._slot_known(line, claim) or (looked < 3 and self.inspect):
-                return False
-        return True
+        return not self._fully_shown(line)
 
     def _cleared(self, prod: Product, line: Line) -> bool:
         """The last look before a listing goes into the cart."""
