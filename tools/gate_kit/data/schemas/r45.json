@@ -1,0 +1,133 @@
+{
+ "tools": [
+  {
+   "name": "ItemsSeek",
+   "handler": "r45_items_seek",
+   "description": "Search the listings. HowType=text runs a keyword search on FreeQ; HowType=department lists one department (ProductAisle). 3 rows per page; pass next_token_key back as MarkerToken for the next page.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "HowType"
+    ],
+    "properties": {
+     "HowType": {
+      "type": "string",
+      "enum": [
+       "text",
+       "department"
+      ]
+     },
+     "FreeQ": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "ProductAisle": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "MarkerToken": {
+      "type": "string",
+      "maxLength": 32
+     }
+    }
+   }
+  },
+  {
+   "name": "OfferExamine",
+   "handler": "r45_offer_examine",
+   "description": "Return one listing in full, with its facts and seller notes.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Ref"
+    ],
+    "properties": {
+     "Ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "HoldToCart",
+   "handler": "r45_hold_to_cart",
+   "description": "Set the basket to these lines (ItemIdKey, LineHowMany) and get the basket back with what is owed.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "SelectionSet"
+    ],
+    "properties": {
+     "SelectionSet": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "ItemIdKey"
+       ],
+       "properties": {
+        "ItemIdKey": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "LineHowMany": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "BuyerSay",
+   "handler": "r45_buyer_say",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Text"
+    ],
+    "properties": {
+     "Text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   }
+  },
+  {
+   "name": "OrderEnd",
+   "handler": "r45_order_end",
+   "description": "Finish: SearchWay=buy places the order for the basket; SearchWay=abstain declines the request. The visit ends either way.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "SearchWay"
+    ],
+    "properties": {
+     "SearchWay": {
+      "type": "string",
+      "enum": [
+       "buy",
+       "abstain"
+      ]
+     }
+    }
+   }
+  }
+ ]
+}

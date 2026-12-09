@@ -1,0 +1,188 @@
+{
+ "tools": [
+  {
+   "name": "Seek",
+   "handler": "r46_seek",
+   "description": "Search the listings. SearchWay=words runs a keyword search on TextInput; SearchWay=aisle lists one group (Group). 4 rows per page; pass next_page back as BookmarkToken for the next page.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "SearchWay"
+    ],
+    "properties": {
+     "SearchWay": {
+      "type": "string",
+      "enum": [
+       "words",
+       "aisle"
+      ]
+     },
+     "TextInput": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "Group": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "BookmarkToken": {
+      "type": "string",
+      "maxLength": 32
+     }
+    }
+   }
+  },
+  {
+   "name": "Specs",
+   "handler": "r46_specs",
+   "description": "Return the facts of one listing.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ItemIdKey"
+    ],
+    "properties": {
+     "ItemIdKey": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "ShowOffer",
+   "handler": "r46_show_offer",
+   "description": "Return one listing with its seller note.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "WhichListingId"
+    ],
+    "properties": {
+     "WhichListingId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "MatchUpOptions",
+   "handler": "r46_match_up",
+   "description": "Compare listings side by side.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "PickedListings"
+    ],
+    "properties": {
+     "PickedListings": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "StashSelection",
+   "handler": "r46_stash",
+   "description": "Set the basket to these lines (WhichId, AmountWanted) and get the basket back with its total.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "FullSelection"
+    ],
+    "properties": {
+     "FullSelection": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "WhichId"
+       ],
+       "properties": {
+        "WhichId": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "AmountWanted": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "SayShopper",
+   "handler": "r46_say_shopper",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ChatWords"
+    ],
+    "properties": {
+     "ChatWords": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   }
+  },
+  {
+   "name": "FinalizeSelection",
+   "handler": "r46_finalize",
+   "description": "Place the order for the basket. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "AbstainRequest",
+   "handler": "r46_abstain",
+   "description": "Decline the request without ordering. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "BalanceSummary",
+   "handler": "r46_balance",
+   "description": "Shows how many shopper messages have been used and how many are left.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  }
+ ]
+}

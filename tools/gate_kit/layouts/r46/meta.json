@@ -1,0 +1,7 @@
+{
+ "layout": "r46",
+ "fidelity": "real",
+ "native_backend": "r46",
+ "source": "data/schemas/r46.json (tools.json schema of the r46 surface)",
+ "report_row": "w-bfce60 (~r45-46, r46surf)"
+}

@@ -1,0 +1,62 @@
+{
+ "delivery": {
+  "id": "w-rmix40-r46-local-practice",
+  "kind": "practice"
+ },
+ "limits": {
+  "call_ticks": 348,
+  "grade_ticks": 6000,
+  "max_arg_bytes": 4096,
+  "max_callstack": 40,
+  "max_steps": 97,
+  "max_turns": 194
+ },
+ "pack_format": 1,
+ "pack_id": "p-rmix40-r46-local",
+ "parts": {
+  "answers/t-18fbfd4508.json": "32985334b3bbfb19a14085cefeec2a5ff90dac80777de09d2961a945fb9831b8",
+  "answers/t-364af09219.json": "6771c11f06e4a49c41d129537c9b94828f0f725a60a65dbd51f0deae371831a2",
+  "answers/t-5b73b14418.json": "ba926b4d29ef11a1d9cf79443c3c0de0b1b630028029b29f32ad0d90ff8f7634",
+  "answers/t-63925e0870.json": "b89f5dffadac7acb3940098c87871c37c776e9f297eb77b37d9b4907b4d32ea4",
+  "answers/t-95425506d3.json": "c93dbc7ee13f2d67e0d9cd92132483c63158de1b7c731e60774f3e6be9a157b1",
+  "answers/t-9790f80250.json": "b1d4230475c13408ab57d7174591f7955526117dc313cec53c3301cef5ef3610",
+  "answers/t-b473323203.json": "3516854fd1f4dd59c83a063bbc787bebe3dd55baf221ea063b3dc8dae809512b",
+  "answers/t-e25d47a180.json": "237d80870a192e1ea8ef80ee4347e4bc094896de4e3dca13a9bd54b7dc92fb3c",
+  "answers/t-edd17349bf.json": "ff2c3b42d53ece31098d4c3a19fa8f396cd15f5ca59dec677cbaebc4a3521c5e",
+  "answers/t-fc302a9208.json": "9240682f563af716ed3de34a6007404fdc6eb1e9a65056995cf27e56bdebcdb9",
+  "tasks/t-18fbfd4508.json": "a5d9d2289b44f36fe05fa754e27a07c11ed398bf6aae0f0a87180307e23eb935",
+  "tasks/t-364af09219.json": "477ef422139ac67d4cce362e68441a708ecca580d9a10587ca4c4f01883223a4",
+  "tasks/t-5b73b14418.json": "773120d6d6f84f778cf5bbc663bbfe854cbd85086e4c46b8e6149c11f67cdc56",
+  "tasks/t-63925e0870.json": "8ac14cce78ed2bc6744135a5bfb1d834dbe9ca90e23c70ddf1391f7d78b84552",
+  "tasks/t-95425506d3.json": "438347d04f171edfefe19b715710ba5fb757860ac81613f2bbabcb086960f596",
+  "tasks/t-9790f80250.json": "b62b8fe5cd2e4087a770be74bf9e0e8d049d399d1cd0191306526eea337b6ac6",
+  "tasks/t-b473323203.json": "55398dd7448e3555859e12b6365479aafaedafbc73b74f4a653caf048affa88e",
+  "tasks/t-e25d47a180.json": "8ef3d71cb479751cef86d6d1b4ca8fe9654df2e355e7a49ecbea6c90b01ccae2",
+  "tasks/t-edd17349bf.json": "718b8262e6b508cb9c9642ed179fa8bd3e543aef2278bab85062086a1cba9841",
+  "tasks/t-fc302a9208.json": "1093dcec882d2f9671753fbee34958ee5474b36bbb46eb0956a8c1d911d1a28a",
+  "world/catalog.jsonl": "b2500a2a46eb3c1e5de10e2bf718729744970d516465acbaf3f09617f5597d87",
+  "world/code/main.star": "d8218a0a7c1644228597fd1695cad0a0948c13c10bb7461eba225de2f311589e",
+  "world/index/jasu.json": "74fd0455bbe32b881a354d92c2807ad44080a12ee4957b5f24063e33a8db2848",
+  "world/index/jasu.tar.gz": "838c511d390c11c62c41d8987ab4cd37b097da35def69d95448318cfccd18391",
+  "world/index/kojefe.json": "e07b8ff54adc85c506d6ee5605657f65418022cea6b5d0ce20bd61b55604e8f6",
+  "world/index/kojefe.tar.gz": "b353a71fe7051546d23455636fe790ca8f9b54f5eaef3d80403a6cc9d765fdbc",
+  "world/index/nemogi.json": "f89d9730679871ac788288d088ea3b4c7d3ee87fc9f87f1800350717b5ccac2a",
+  "world/index/nemogi.tar.gz": "34eae48735358123870d06f29b6661fd3303eeb1aea7e46f62dbef87f9b33f26",
+  "world/index/seller.json": "5aea924ccb5e57ae9650e7929033a03444e1a0278ff540bfa4af7bacdf3f3334",
+  "world/index/seller.tar.gz": "21980f5a9702c4a20a3d77bcf4015bd6786321981b4c24020a26c11a39bb2e57",
+  "world/tools.json": "abcf218b2dcfd8e10a6b681bdd2719cda29ac855be7e1326b8c4b42178008d77"
+ },
+ "runtime_contract": 8,
+ "sandbox": {
+  "generator": "oro-env-gen 0.1.0 oro_world_pack_v1",
+  "implementation": "starlark-pyo3",
+  "language": "starlark",
+  "version": "2026.1.3"
+ },
+ "signature": {
+  "algorithm": "ed25519",
+  "key_id": "qual160-local",
+  "value": "dK37NvOqZ36VXe94CkjkB7Cx4EZ6NtcxsGNUr7rCLW80fJQStE1Us5DMM8PNAJK/jNd1aktjs1TeVlGtEJ9NAw=="
+ },
+ "world_id": "w-rmix40-r46-local"
+}

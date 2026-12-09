@@ -1,0 +1,154 @@
+{
+ "tools": [
+  {
+   "name": "listings_lookup",
+   "description": "Search the listings. start is the row offset.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "search_for_input"
+    ],
+    "properties": {
+     "search_for_input": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+     },
+     "start": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   },
+   "handler": "gate_r43b_listings_lookup"
+  },
+  {
+   "name": "item_inspect",
+   "description": "One listing in full.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ref"
+    ],
+    "properties": {
+     "ref": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   },
+   "handler": "gate_r43b_item_inspect"
+  },
+  {
+   "name": "options_weigh",
+   "description": "Compare listings side by side.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "skus"
+    ],
+    "properties": {
+     "skus": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "minItems": 1,
+      "maxItems": 8
+     }
+    }
+   },
+   "handler": "gate_r43b_options_weigh"
+  },
+  {
+   "name": "message",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "message_text"
+    ],
+    "properties": {
+     "message_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   },
+   "handler": "gate_r43b_message"
+  },
+  {
+   "name": "selection_add",
+   "description": "Hold or drop units of one item.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "item_key",
+     "verb_kind"
+    ],
+    "properties": {
+     "item_key": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     },
+     "item_units": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+     },
+     "verb_kind": {
+      "type": "string",
+      "enum": [
+       "hold",
+       "drop"
+      ]
+     }
+    }
+   },
+   "handler": "gate_r43b_selection_add"
+  },
+  {
+   "name": "list_my_items",
+   "description": "Show the basket and the running total.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r43b_list_my_items"
+  },
+  {
+   "name": "item_finalize",
+   "description": "Place the order. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r43b_item_finalize"
+  },
+  {
+   "name": "request_stand_down",
+   "description": "Decline without ordering. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r43b_request_stand_down"
+  }
+ ]
+}

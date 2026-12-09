@@ -1,0 +1,7 @@
+{
+ "layout": "syn",
+ "fidelity": "real",
+ "native_backend": "syn",
+ "source": "data/schemas/syn.json (synthetic tool names, not a race layout)",
+ "report_row": "(harness stress layout, not a race)"
+}

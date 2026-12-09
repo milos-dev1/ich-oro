@@ -1,0 +1,174 @@
+{
+ "tools": [
+  {
+   "name": "lookup",
+   "description": "Search the listings. search_how=search runs a keyword search on phrase or lists a product_class; page with batch.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "search_how"
+    ],
+    "properties": {
+     "phrase": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "product_class": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "manufacturer": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "search_how": {
+      "type": "string",
+      "enum": [
+       "search",
+       "match"
+      ]
+     },
+     "batch": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "limit_bound": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 50
+     }
+    }
+   },
+   "handler": "gate_r36_lookup"
+  },
+  {
+   "name": "line_up_items",
+   "description": "Compare listings side by side.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "target_skus"
+    ],
+    "properties": {
+     "target_skus": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "minItems": 1,
+      "maxItems": 8
+     }
+    }
+   },
+   "handler": "gate_r36_line_up_items"
+  },
+  {
+   "name": "examine",
+   "description": "One listing in full.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "target_listing"
+    ],
+    "properties": {
+     "target_listing": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   },
+   "handler": "gate_r36_examine"
+  },
+  {
+   "name": "say_buyer",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "words"
+    ],
+    "properties": {
+     "words": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   },
+   "handler": "gate_r36_say_buyer"
+  },
+  {
+   "name": "set_selection",
+   "description": "Change the basket: insert or remove units of one item.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "item_id_number",
+     "change",
+     "amount_total"
+    ],
+    "properties": {
+     "item_id_number": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     },
+     "change": {
+      "type": "string",
+      "enum": [
+       "insert",
+       "remove"
+      ]
+     },
+     "amount_total": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 5
+     }
+    }
+   },
+   "handler": "gate_r36_set_selection"
+  },
+  {
+   "name": "my_items_list",
+   "description": "Show the basket and the amount due.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r36_my_items_list"
+  },
+  {
+   "name": "buy_now",
+   "description": "Place the order. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r36_buy_now"
+  },
+  {
+   "name": "refuse_order",
+   "description": "Decline without ordering. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r36_refuse_order"
+  }
+ ]
+}

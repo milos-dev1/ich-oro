@@ -1,3 +1,10 @@
 __pycache__/
 .pytest_cache/
 *.pyc
+.cache/
+tools/gate_kit/.cache/
+tools/gate_kit/out/
+tools/gate_kit/out_*/
+*.egg-info/
+.venv/
+venv/

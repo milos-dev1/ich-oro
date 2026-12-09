@@ -1,0 +1,7 @@
+{
+ "layout": "r45",
+ "fidelity": "real",
+ "native_backend": "r45",
+ "source": "data/schemas/r45.json (tools.json schema of the r45 surface)",
+ "report_row": "w-af70e9 (~r44-45, r45surf)"
+}

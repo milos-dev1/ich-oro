@@ -1,0 +1,159 @@
+{
+ "tools": [
+  {
+   "name": "listings_lookup",
+   "description": "Search the listings by keywords. page_number_num pages through results.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "search_terms"
+    ],
+    "properties": {
+     "search_terms": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 200
+     },
+     "page_number_num": {
+      "type": "integer",
+      "minimum": 1
+     }
+    }
+   },
+   "handler": "gate_r43a_listings_lookup"
+  },
+  {
+   "name": "full_specs_of_item",
+   "description": "The attribute sheet of one listing.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "chosen_listing_id"
+    ],
+    "properties": {
+     "chosen_listing_id": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   },
+   "handler": "gate_r43a_full_specs_of_item"
+  },
+  {
+   "name": "offer_examine",
+   "description": "One listing as shown, with the seller's remarks.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "listing_id_code"
+    ],
+    "properties": {
+     "listing_id_code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   },
+   "handler": "gate_r43a_offer_examine"
+  },
+  {
+   "name": "shopper_ask",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "text_text"
+    ],
+    "properties": {
+     "text_text": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   },
+   "handler": "gate_r43a_shopper_ask"
+  },
+  {
+   "name": "item_set",
+   "description": "Set the basket to these entries.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "entries"
+    ],
+    "properties": {
+     "entries": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "item_id_key"
+       ],
+       "properties": {
+        "item_id_key": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "item_qty": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   },
+   "handler": "gate_r43a_item_set"
+  },
+  {
+   "name": "summary_my_items",
+   "description": "Show the basket and the total.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r43a_summary_my_items"
+  },
+  {
+   "name": "request_conclude",
+   "description": "Finish. lookup_how=buy places the order, lookup_how=refuse declines. Give a short rationale.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "lookup_how",
+     "rationale"
+    ],
+    "properties": {
+     "lookup_how": {
+      "type": "string",
+      "enum": [
+       "buy",
+       "refuse"
+      ]
+     },
+     "rationale": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 1000
+     }
+    }
+   },
+   "handler": "gate_r43a_request_conclude"
+  }
+ ]
+}

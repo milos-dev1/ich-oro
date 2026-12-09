@@ -1,0 +1,7 @@
+{
+ "layout": "s160",
+ "fidelity": "real",
+ "native_backend": null,
+ "source": "data/schemas/s160.json (tools.json schema of the qualifying suite-160 surface; schema only, no suite tasks); output shapes from live traces",
+ "report_row": "qualifying suite 160 (r48surf)"
+}

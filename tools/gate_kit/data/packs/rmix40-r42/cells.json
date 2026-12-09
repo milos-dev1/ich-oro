@@ -1,0 +1,122 @@
+{
+ "t-307498ed01": {
+  "surface": "r42",
+  "src": "race26-v2",
+  "refuse": true,
+  "garble": false,
+  "budget": 2,
+  "proc": false,
+  "cell": "surface=r42|refuse=on|budget=2|garble=off",
+  "file_from": "race26-v2",
+  "budget_was": 3,
+  "steps": 46
+ },
+ "t-37bdfee217": {
+  "surface": "r42",
+  "src": "race30-v1",
+  "refuse": true,
+  "garble": false,
+  "budget": 3,
+  "proc": false,
+  "cell": "surface=r42|refuse=on|budget=3|garble=off",
+  "file_from": "race30-v1",
+  "budget_was": 2,
+  "steps": 122
+ },
+ "t-3d4fb3dae8": {
+  "surface": "r42",
+  "src": "race26-v2",
+  "refuse": false,
+  "garble": false,
+  "budget": 2,
+  "proc": false,
+  "cell": "surface=r42|refuse=off|budget=2|garble=off",
+  "file_from": "race26-v2",
+  "budget_was": 3,
+  "steps": 88
+ },
+ "t-4e39651172": {
+  "surface": "r42",
+  "src": "race30-v1",
+  "refuse": true,
+  "garble": true,
+  "budget": 4,
+  "proc": false,
+  "cell": "surface=r42|refuse=on|budget=4|garble=on",
+  "file_from": "race30-v1",
+  "budget_was": 2,
+  "steps": 108
+ },
+ "t-55bbc2a0c6": {
+  "surface": "r42",
+  "src": "race26-v2",
+  "refuse": false,
+  "garble": true,
+  "budget": 4,
+  "proc": false,
+  "cell": "surface=r42|refuse=off|budget=4|garble=on",
+  "file_from": "race26-v2",
+  "budget_was": 3,
+  "steps": 46
+ },
+ "t-78032f8411": {
+  "surface": "r42",
+  "src": "race30-v1",
+  "refuse": true,
+  "garble": true,
+  "budget": 2,
+  "proc": true,
+  "cell": "surface=r42|refuse=on|budget=2|garble=on",
+  "file_from": "race30-r36-proc4",
+  "budget_was": 2,
+  "steps": 108
+ },
+ "t-848b0eb650": {
+  "surface": "r42",
+  "src": "race32-v1",
+  "refuse": false,
+  "garble": true,
+  "budget": 2,
+  "proc": true,
+  "cell": "surface=r42|refuse=off|budget=2|garble=on",
+  "file_from": "race32-r36-proc6",
+  "budget_was": 2,
+  "steps": 37
+ },
+ "t-8d4bc24f68": {
+  "surface": "r42",
+  "src": "race26-v2",
+  "refuse": false,
+  "garble": false,
+  "budget": 3,
+  "proc": false,
+  "cell": "surface=r42|refuse=off|budget=3|garble=off",
+  "file_from": "race26-v2",
+  "budget_was": 3,
+  "steps": 46
+ },
+ "t-9c7e38f1e8": {
+  "surface": "r42",
+  "src": "race32-v1",
+  "refuse": false,
+  "garble": true,
+  "budget": 3,
+  "proc": false,
+  "cell": "surface=r42|refuse=off|budget=3|garble=on",
+  "file_from": "race32-v1",
+  "budget_was": 2,
+  "steps": 37
+ },
+ "t-a116bd9981": {
+  "surface": "r42",
+  "src": "race26-v2",
+  "refuse": false,
+  "garble": false,
+  "budget": 4,
+  "proc": false,
+  "cell": "surface=r42|refuse=off|budget=4|garble=off",
+  "file_from": "race26-v2",
+  "budget_was": 3,
+  "steps": 88
+ }
+}

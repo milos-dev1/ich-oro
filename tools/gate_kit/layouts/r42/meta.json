@@ -1,0 +1,7 @@
+{
+ "layout": "r42",
+ "fidelity": "real",
+ "native_backend": "r42",
+ "source": "data/schemas/r42.json (tools.json schema of the r42 surface)",
+ "report_row": "w-e4faf6 (~r39-42, r42surf)"
+}

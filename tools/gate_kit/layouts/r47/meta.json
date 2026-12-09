@@ -1,0 +1,7 @@
+{
+ "layout": "r47",
+ "fidelity": "argname",
+ "native_backend": null,
+ "source": "trace race 47 (study_r47_traces) + harness_r47 r47_tools(); constraints guessed",
+ "report_row": "r47"
+}

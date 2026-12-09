@@ -1,0 +1,171 @@
+{
+ "tools": [
+  {
+   "name": "HuntListings",
+   "handler": "r42_hunt_listings",
+   "description": "Search the listings. MethodType=freetext runs a keyword search on Needle; MethodType=attributes lists one department (Range). CostCeiling is a maximum price. 8 rows per page; pass continue_with back as Leaf for the next page.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "MethodType"
+    ],
+    "properties": {
+     "MethodType": {
+      "type": "string",
+      "enum": [
+       "freetext",
+       "attributes"
+      ]
+     },
+     "Needle": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "Range": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "Leaf": {
+      "type": "integer",
+      "minimum": 1
+     },
+     "CostCeiling": {
+      "type": "integer",
+      "minimum": 0
+     }
+    }
+   }
+  },
+  {
+   "name": "Weigh",
+   "handler": "r42_weigh",
+   "description": "Compare listings side by side, with their facts.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ChosenItems"
+    ],
+    "properties": {
+     "ChosenItems": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "ShowItem",
+   "handler": "r42_show_item",
+   "description": "Return one listing in full, with its facts.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "ItemRef"
+    ],
+    "properties": {
+     "ItemRef": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "AddItem",
+   "handler": "r42_add_item",
+   "description": "Set the basket to these lines (Ref, ItemAmount) and get the basket back with its subtotal.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "BasketLinesList"
+    ],
+    "properties": {
+     "BasketLinesList": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "Ref"
+       ],
+       "properties": {
+        "Ref": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "ItemAmount": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "SayShopper",
+   "handler": "r42_say_shopper",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Line"
+    ],
+    "properties": {
+     "Line": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   }
+  },
+  {
+   "name": "CloseOrder",
+   "handler": "r42_close_order",
+   "description": "Finish: HowChoice=commit places the order for the basket; HowChoice=pass declines the request. The visit ends either way.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "HowChoice"
+    ],
+    "properties": {
+     "HowChoice": {
+      "type": "string",
+      "enum": [
+       "commit",
+       "pass"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "RemainingSummary",
+   "handler": "r42_remaining_summary",
+   "description": "Shows how much of the message allowance has been used and how much is left.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "properties": {}
+   }
+  }
+ ]
+}

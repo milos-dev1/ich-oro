@@ -1,0 +1,188 @@
+{
+ "tools": [
+  {
+   "name": "Rummage",
+   "handler": "syn_rummage",
+   "description": "Look through the store. Mode=phrase matches Phrase against the listings; Mode=shelf lists everything on one shelf (Shelf). 5 hits per page; hand cursor_next back as Cursor for more.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Mode"
+    ],
+    "properties": {
+     "Mode": {
+      "type": "string",
+      "enum": [
+       "phrase",
+       "shelf"
+      ]
+     },
+     "Phrase": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "Shelf": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "Cursor": {
+      "type": "string",
+      "maxLength": 32
+     }
+    }
+   }
+  },
+  {
+   "name": "Particulars",
+   "handler": "syn_particulars",
+   "description": "The attribute sheet of one listing.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Code"
+    ],
+    "properties": {
+     "Code": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "Glimpse",
+   "handler": "syn_glimpse",
+   "description": "One listing as shown on the shelf, with the vendor's remarks.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Ticket"
+    ],
+    "properties": {
+     "Ticket": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   }
+  },
+  {
+   "name": "SetBeside",
+   "handler": "syn_set_beside",
+   "description": "Put up to four listings next to each other.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Codes"
+    ],
+    "properties": {
+     "Codes": {
+      "type": "array",
+      "minItems": 1,
+      "maxItems": 8,
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "TalkToClient",
+   "handler": "syn_talk",
+   "description": "Say something to the person you are shopping for; their answer comes back.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Utterance"
+    ],
+    "properties": {
+     "Utterance": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   }
+  },
+  {
+   "name": "PackTrolley",
+   "handler": "syn_pack",
+   "description": "Make the trolley hold exactly these lines (Code, Count); returns the trolley and its grand total.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "Contents"
+    ],
+    "properties": {
+     "Contents": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "Code"
+       ],
+       "properties": {
+        "Code": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "Count": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   }
+  },
+  {
+   "name": "Checkout",
+   "handler": "syn_checkout",
+   "description": "Pay for the trolley. This ends the visit.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "Withdraw",
+   "handler": "syn_withdraw",
+   "description": "Walk away without buying anything. This ends the visit.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "TalkAllowance",
+   "handler": "syn_allowance",
+   "description": "How many things you may still say to the client, and how many you have said.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  }
+ ]
+}

@@ -1,0 +1,159 @@
+{
+ "tools": [
+  {
+   "name": "find_goods",
+   "handler": "r48_find_goods",
+   "description": "Search the catalog by text. Pass the continuation token to see the next slice.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "free_search_for"
+    ],
+    "properties": {
+     "free_search_for": {
+      "type": "string",
+      "maxLength": 80,
+      "minLength": 1
+     },
+     "token_token": {
+      "type": "string",
+      "maxLength": 200
+     }
+    }
+   }
+  },
+  {
+   "name": "detail_product",
+   "handler": "r48_detail_product",
+   "description": "Full record for one item, including its properties.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "chosen_item_id"
+    ],
+    "properties": {
+     "chosen_item_id": {
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1
+     }
+    }
+   }
+  },
+  {
+   "name": "contrast_products",
+   "handler": "r48_contrast_products",
+   "description": "Compare several items.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "chosen_listings"
+    ],
+    "properties": {
+     "chosen_listings": {
+      "type": "array",
+      "items": {
+       "type": "string",
+       "minLength": 1,
+       "maxLength": 64
+      },
+      "minItems": 1,
+      "maxItems": 12
+     }
+    }
+   }
+  },
+  {
+   "name": "contact_customer",
+   "handler": "r48_contact_customer",
+   "description": "Ask the shopper one question.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "note_text"
+    ],
+    "properties": {
+     "note_text": {
+      "type": "string",
+      "maxLength": 800,
+      "minLength": 1
+     }
+    }
+   }
+  },
+  {
+   "name": "put_quantity",
+   "handler": "r48_put_quantity",
+   "description": "Change how many of an item are held.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "article",
+     "verb_type"
+    ],
+    "properties": {
+     "article": {
+      "type": "string",
+      "maxLength": 64,
+      "minLength": 1
+     },
+     "count_needed": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 10
+     },
+     "verb_type": {
+      "type": "string",
+      "enum": [
+       "plus",
+       "discard"
+      ]
+     }
+    }
+   }
+  },
+  {
+   "name": "trolley_contents",
+   "handler": "r48_trolley_contents",
+   "description": "Show the trolley contents.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "submit_purchase",
+   "handler": "r48_submit_purchase",
+   "description": "Complete the purchase. Final: no further actions.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   }
+  },
+  {
+   "name": "decline",
+   "handler": "r48_decline",
+   "description": "Stop without a purchase. Final.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {
+     "explanation_note": {
+      "type": "string",
+      "maxLength": 400
+     }
+    }
+   }
+  }
+ ]
+}

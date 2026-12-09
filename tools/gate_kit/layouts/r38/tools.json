@@ -1,0 +1,145 @@
+{
+ "tools": [
+  {
+   "name": "seek",
+   "description": "Search the listings. kindChoice=words runs a keyword search on textInput; kindChoice=category lists productShelf; page with nextNext.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "kindChoice"
+    ],
+    "properties": {
+     "kindChoice": {
+      "type": "string",
+      "enum": [
+       "words",
+       "category"
+      ]
+     },
+     "textInput": {
+      "type": "string",
+      "maxLength": 200
+     },
+     "productShelf": {
+      "type": "string",
+      "maxLength": 100
+     },
+     "nextNext": {
+      "type": "string",
+      "maxLength": 32
+     }
+    }
+   },
+   "handler": "gate_r38_seek"
+  },
+  {
+   "name": "itemExamine",
+   "description": "One listing in full, with its facts and seller note.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "chosenListingId"
+    ],
+    "properties": {
+     "chosenListingId": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 64
+     }
+    }
+   },
+   "handler": "gate_r38_itemExamine"
+  },
+  {
+   "name": "buyerMessage",
+   "description": "Send a message to the shopper and get the reply.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "chatBody"
+    ],
+    "properties": {
+     "chatBody": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 2000
+     }
+    }
+   },
+   "handler": "gate_r38_buyerMessage"
+  },
+  {
+   "name": "addToBasket",
+   "description": "Set the basket to these lines (idCode, itemQty).",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [
+     "fullRows"
+    ],
+    "properties": {
+     "fullRows": {
+      "type": "array",
+      "maxItems": 8,
+      "items": {
+       "type": "object",
+       "additionalProperties": false,
+       "required": [
+        "idCode"
+       ],
+       "properties": {
+        "idCode": {
+         "type": "string",
+         "minLength": 1,
+         "maxLength": 64
+        },
+        "itemQty": {
+         "type": "integer",
+         "minimum": 1,
+         "maximum": 5
+        }
+       }
+      }
+     }
+    }
+   },
+   "handler": "gate_r38_addToBasket"
+  },
+  {
+   "name": "itemsBag",
+   "description": "Show the basket and the total.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r38_itemsBag"
+  },
+  {
+   "name": "orderFinalize",
+   "description": "Place the order. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r38_orderFinalize"
+  },
+  {
+   "name": "pass",
+   "description": "Decline without ordering. The visit ends.",
+   "parameters": {
+    "type": "object",
+    "additionalProperties": false,
+    "required": [],
+    "properties": {}
+   },
+   "handler": "gate_r38_pass"
+  }
+ ]
+}
