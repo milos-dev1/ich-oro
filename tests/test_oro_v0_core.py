@@ -1,0 +1,897 @@
+"""Tests for the v0 core shopping agent."""
+
+from __future__ import annotations
+
+import json
+import re
+import time
+
+from myagents import oro_v0_core as agent
+
+
+def _product(pid: str, **fields: object) -> agent.Product:
+    prod = agent.Product(pid)
+    prod.price = fields.pop("price", None)  # type: ignore[assignment]
+    prod.stock = True
+    for key, value in fields.items():
+        if isinstance(value, (int, float)) and not isinstance(value, bool):
+            prod.numbers[key] = float(value)
+            continue
+        text = str(value)
+        prod.shorts[key] = text
+        prod.texts.append(text)
+        prod.tokens |= agent.tokens(text)
+    if prod.price is not None:
+        prod.numbers.setdefault("price", float(prod.price))
+    return prod
+
+
+def _line(label: str, musts: list[str] | None = None) -> agent.Line:
+    line = agent.Line(label, musts or [], 1, [label])
+    return line
+
+
+def test_clients_retries_and_wall():
+    assert agent.CHEAP_MODEL == "anthropic/claude-haiku-5.5"
+    assert agent.SONNET_MODEL == "anthropic/claude-sonnet-5.5"
+    assert agent.STRONG_MODEL == "openai/gpt-6-luna"
+    assert agent.LIGHT_CLIENT.max_retries >= 1
+    assert agent.HEAVY_CLIENT.max_retries >= 1
+    assert agent.SPARE_CLIENT.max_retries >= 2
+    assert agent.LIGHT_CLIENT.timeout == 40
+    assert agent.ORDER_AT == 220.0
+    assert agent.HARD_STOP == 268.0
+    assert agent.model_room(10, agent.CHEAP_TIMEOUT, closing=False)
+    assert agent.model_room(agent.ORDER_AT, agent.CHEAP_TIMEOUT, closing=False) is False
+    assert agent.model_room(agent.ORDER_AT, agent.STRONG_TIMEOUT, closing=True)
+    assert agent.model_room(agent.HARD_STOP - 5, agent.CHEAP_TIMEOUT, closing=True) is False
+    assert agent.ORDER_AT + 2 * agent.CHEAP_TIMEOUT > agent.ORDER_AT
+    assert agent.CHEAP_TIMEOUT + agent.STRONG_TIMEOUT < agent.HARD_STOP - agent.ORDER_AT + agent.CHEAP_TIMEOUT
+
+
+def test_symbolic_caps_and_floors_compare_as_numbers():
+    caps = agent.parse_bounds("price <= 40 and width < 12")
+    assert any(item.kind == "max" and item.number == 40 and not item.strict for item in caps)
+    assert any(item.kind == "max" and item.number == 12 and item.strict for item in caps)
+    over = agent.parse_bounds("weight must not exceed 8")
+    assert any(item.kind == "max" and item.number == 8 for item in over)
+    not_over = agent.parse_bounds("not over 15")
+    assert any(item.kind == "max" and item.number == 15 for item in not_over)
+    keyed = agent.parse_bounds("price_max 25 and size_min 16")
+    assert any(item.kind == "max" and item.number == 25 and item.prop == "" for item in keyed)
+    assert any(item.kind == "min" and item.number == 16 and "size" in item.prop for item in keyed)
+    floor = agent.parse_bounds("need 16 oz or larger")
+    assert any(item.kind == "min" and item.number == 16 for item in floor)
+    cheap = _product("p-aaaaaaaaaaaa", price=20, width=10)
+    dear = _product("p-bbbbbbbbbbbb", price=40, width=10)
+    wide = _product("p-cccccccccccc", price=20, width=14)
+    price_cap = agent.Bound("max", 30)
+    width_cap = agent.Bound("max", 12, "width", strict=True)
+    assert agent.bound_status(cheap, price_cap) == "yes"
+    assert agent.bound_status(dear, price_cap) == "no"
+    assert agent.bound_status(cheap, width_cap) == "yes"
+    assert agent.bound_status(wide, width_cap) == "no"
+    larger = agent.Bound("min", 16, "size")
+    small = _product("p-dddddddddddd", price=10, size=12)
+    big = _product("p-eeeeeeeeeeee", price=10, size=18)
+    assert agent.bound_status(small, larger) == "no"
+    assert agent.bound_status(big, larger) == "yes"
+    assert agent.bound_kind("<= 4") == "max"
+    assert agent.bound_kind("or larger 3") is None or agent.bound_kind("3 or larger") == "min"
+
+
+def test_false_availability_blocks_and_other_flags_do_not():
+    assert agent.record_says_unbuyable({"in_stock": False, "featured": True})
+    assert agent.record_says_unbuyable({"available": 0})
+    assert agent.record_says_unbuyable({"inventory": "no"})
+    assert agent.record_says_unbuyable({"featured": False, "on_sale": False}) is False
+    assert agent.looks_unbuyable("sold out yesterday")
+    assert agent.looks_unbuyable("in_stock: False")
+    assert agent.looks_unbuyable("ready to ship") is False
+
+
+def test_queries_keep_the_product_noun_and_lead_with_the_specific_wording():
+    options = agent.query_options("ceramic mug", ["blue"])
+    assert options[0].split()[0] == "blue"
+    assert options[0].endswith("mug") or "mug" in options[0].split()
+    assert all("mug" in option.split() for option in options)
+    nxt = agent.follow_up_query("ceramic mug", [options[0]], ["blue"])
+    assert nxt is not None
+    assert "mug" in nxt.split()
+    assert nxt != options[0]
+    assert agent.follow_up_query("mug", ["mug"], []) is None
+    assert agent.keep_paging(False, "tok")
+    assert agent.keep_paging(True, "tok") is False
+    assert agent.keep_paging(False, "") is False
+    assert agent.keep_paging(False, None) is False
+
+
+def test_unverified_requirement_fails_and_a_shown_one_passes():
+    line = _line("ceramic mug", ["color: blue"])
+    shown = _product("p-aaaaaaaaaaaa", price=10, color="blue", title="ceramic mug")
+    hidden = _product("p-bbbbbbbbbbbb", price=8, title="ceramic mug")
+    other = _product("p-cccccccccccc", price=9, color="red", title="ceramic mug")
+    assert agent.requirement_status(shown, line) == "yes"
+    assert agent.requirement_status(hidden, line) == "unsure"
+    assert agent.requirement_status(other, line) == "no"
+    plain = _line("ceramic mug")
+    assert agent.requirement_status(hidden, plain) == "yes"
+
+
+def test_cut_json_recovers_the_product_phrase():
+    raw = '{"item": "linen napkin", "attributes": ['
+    recovered = agent.recover_cut_json(raw)
+    assert recovered is not None
+    assert recovered["item"] == "linen napkin"
+    assert agent.recover_cut_json("no object here") is None
+    parsed = agent.parse_extract(recovered, "please find a linen napkin")
+    assert "napkin" in parsed["item"]
+
+
+def test_string_rows_and_cursor_token():
+    row = agent.pair_row("id: p-aaaabbbbcccc | price: 10 | name: cup")
+    assert row is not None
+    assert agent.row_id(row) == "p-aaaabbbbcccc"
+    obs = {
+        "count_count": 2,
+        "further": "tok",
+        "title_line": "a long label with spaces",
+        "listings_set": [{"id": "p-aaaabbbbcccc", "price": 10, "name": "cup"}],
+    }
+    assert agent.cursor_value(obs) == ("tok", True)
+    assert agent.shallow_rows(obs)[0]["id"] == "p-aaaabbbbcccc"
+
+
+def test_closing_pair_and_schema_guard():
+    tool = agent.Tool(
+        "finish",
+        "End the visit.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["choice"],
+            "properties": {"choice": {"type": "string", "enum": ["commit", "halt"]}},
+        },
+    )
+    param = tool.params["choice"]
+    assert agent.finish_meaning("commit", tool, param) == "buy"
+    assert agent.finish_meaning("halt", tool, param) == "stop"
+    prepared = agent.prepare_call(tool, {"choice": "nope"}, {"op": "buy", "mode": "commit"}, set())
+    assert prepared == {"choice": "commit"}
+    rejected = agent.prepare_call(tool, {"choice": ""}, {"op": "buy"}, set())
+    assert rejected is None or rejected.get("choice") in ("commit", "halt")
+
+
+def test_question_uses_listing_values_not_field_names():
+    problem = {
+        "environment": {
+            "binding": {"episode_id": "e"},
+            "policy_view": {
+                "query": "I am looking for a mug",
+                "max_steps": 12,
+                "tools": [
+                    {
+                        "name": "s",
+                        "description": "Search by words.",
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["q"],
+                            "properties": {"q": {"type": "string", "minLength": 1, "maxLength": 80}},
+                        },
+                    },
+                    {
+                        "name": "a",
+                        "description": "Send a message to the shopper and read the reply.",
+                        "parameters": {
+                            "type": "object",
+                            "additionalProperties": False,
+                            "required": ["words"],
+                            "properties": {"words": {"type": "string", "minLength": 1, "maxLength": 400}},
+                        },
+                    },
+                ],
+            },
+        }
+    }
+    session = agent.Session(problem)
+    line = agent.Line("mug", [], 1, ["mug"])
+    blue = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="mug")
+    red = _product("p-bbbbbbbbbbbb", price=12, hue="red", title="mug")
+    blue.from_search = True
+    red.from_search = True
+    line.pool = {blue.id: blue, red.id: red}
+    line.paging_done = True
+    session.lines = [line]
+    session.attributes = []
+    options = session._option_values(line)
+    assert options == ["blue", "red"] or set(options) == {"blue", "red"}
+    question = session._question(line)
+    assert question is not None
+    assert "hue" not in question.lower()
+    assert "blue" in question and "red" in question
+    line.option_values = ["blue", "red"]
+    session._note_reply(line, {"reply": "blue please"})
+    assert any("blue" in must for must in line.musts)
+
+
+def test_a_partial_basket_is_not_ready():
+    problem = {
+        "environment": {
+            "binding": {},
+            "policy_view": {"query": "two items", "max_steps": 12, "tools": []},
+        }
+    }
+    session = agent.Session(problem)
+    first = _line("mug")
+    second = _line("bowl")
+    mug = _product("p-aaaaaaaaaaaa", price=10, title="mug")
+    mug.from_search = True
+    first.pool = {mug.id: mug}
+    first.chosen = mug
+    first.phrasing_tried = ["mug", "ceramic mug"]
+    second.phrasing_tried = ["bowl", "glass bowl"]
+    session.lines = [first, second]
+    assert session._basket_ready() is False
+    assert session._confirmed(first)
+    assert session._confirmed(second) is False
+    assert session._may_decline() is True
+
+
+def test_agent_file_avoids_suite_tool_words():
+    text = open(agent.__file__, encoding="utf-8").read().lower()
+    banned = (
+        "abstain allowance bag beside conclude contrast datasheet examine finalize "
+        "glimpse goods hunt lookup pack particulars rummage seek settle specs stash "
+        "trolley weigh withdraw"
+    ).split()
+    for word in banned:
+        assert re.search(rf"\b{word}\b", text) is None
+
+
+def test_repeat_guard_blocks_a_rejected_call():
+    guard = agent.RepeatGuard()
+    args = {"q": "mug"}
+    assert guard.allow("s", args)
+    guard.observe("s", args, {"error": "invalid_arguments"})
+    assert guard.allow("s", args) is False
+    assert guard.allow("s", {"q": "bowl"})
+
+
+def test_extract_fallback_skips_the_process_sentence():
+    raw = (
+        "Up in Leeds it is chucking it down. "
+        "The steps say to send a message when stock is gone. "
+        "I am looking for a linen napkin. "
+        "Cap is 9000 pennies."
+    )
+    extracted = agent.fallback_extract(raw)
+    assert extracted["item"] == "linen napkin"
+    assert extracted["budget"] == 9000
+    assert json.dumps(agent.build_queries("brass hinge", ["narrow"]))
+    queries = agent.build_queries("brass hinge", ["narrow"])
+    assert queries
+    assert all("hinge" in query.split() for query in queries)
+    assert queries[0].startswith("narrow")
+
+
+def test_alternate_wording_and_a_second_page():
+    options = agent.query_options("notebook", [], "laptop")
+    assert options[0] == "notebook"
+    assert "laptop" in options
+    assert agent.page_further(1, "tok")
+    assert agent.page_further(2, "tok") is False
+    assert agent.page_further(1, None) is False
+
+
+def test_shopper_text_drops_internal_names():
+    spoken = agent.shopper_text("please open trolley_contents for p-abcdef012345 now")
+    assert "trolley_contents" not in spoken
+    assert "p-abcdef012345" not in spoken
+    assert "please" in spoken and "open" in spoken
+    tool = agent.Tool(
+        "ask",
+        "Send words to the shopper.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["words"],
+            "properties": {"words": {"type": "string", "minLength": 1, "maxLength": 400}},
+        },
+    )
+    prepared = agent.prepare_call(
+        tool,
+        {"words": "check trolley_contents and p-abcdef012345"},
+        {"op": "ask", "text": "check trolley_contents and p-abcdef012345"},
+        set(),
+    )
+    assert prepared is not None
+    assert "trolley_contents" not in prepared["words"]
+    assert "p-" not in prepared["words"]
+
+
+def test_empty_cart_declines_instead_of_submitting():
+    problem = {
+        "environment": {
+            "binding": {},
+            "policy_view": {
+                "query": "a mug",
+                "max_steps": 8,
+                "tools": [
+                    {
+                        "name": "s",
+                        "description": "Search by words.",
+                        "parameters": {
+                            "type": "object",
+                            "properties": {"q": {"type": "string"}},
+                            "required": ["q"],
+                        },
+                    },
+                    {
+                        "name": "pay",
+                        "description": "Place the order.",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                    {
+                        "name": "stop",
+                        "description": "Decline the request.",
+                        "parameters": {"type": "object", "properties": {}},
+                    },
+                ],
+            },
+        }
+    }
+    session = agent.Session(problem)
+    session.roles["pay"] = "buy"
+    session.roles["stop"] = "refuse"
+    session._bind_pointers()
+    assert session._cart_has_items() is False
+    assert session._buy_intent() is None
+    intent = session._close_intent()
+    assert intent is not None
+    assert intent["op"] == "decline"
+    assert intent["tool"] == "stop"
+
+
+def test_only_an_explicit_conflict_rejects_a_listing():
+    problem = {
+        "environment": {
+            "binding": {},
+            "policy_view": {"query": "mug", "max_steps": 8, "tools": []},
+        }
+    }
+    session = agent.Session(problem)
+    line = _line("mug")
+    shown = _product("p-aaaaaaaaaaaa", price=10, title="mug")
+    hidden = _product("p-bbbbbbbbbbbb", price=8, title="mug")
+    other = _product("p-cccccccccccc", price=9, color="red", title="mug")
+    sold = _product("p-dddddddddddd", price=7, title="mug")
+    sold.stock = False
+    for prod in (shown, hidden, other, sold):
+        prod.from_search = True
+    line.pool = {prod.id: prod for prod in (shown, hidden, other)}
+    line.musts = ["color: blue"]
+    line.hard_musts = ["color: blue"]
+    shown.shorts["color"] = "blue"
+    session.lines = [line]
+    assert session._choose(line) is not None
+    # A listing that shows the requirement comes first, then price.
+    assert session._wants_cheap()
+    assert session._choose(line).id == shown.id
+    line.pool = {hidden.id: hidden}
+    picked = session._choose(line)
+    assert picked is not None and picked.id == hidden.id
+    line.pool = {other.id: other}
+    assert session._choose(line) is None
+    line.musts = []
+    line.hard_musts = []
+    line.pool = {sold.id: sold}
+    assert session._choose(line) is None
+
+
+def test_a_relaxed_reply_drops_the_asked_preference():
+    problem = {
+        "environment": {
+            "binding": {},
+            "policy_view": {"query": "mug", "max_steps": 8, "tools": []},
+        }
+    }
+    session = agent.Session(problem)
+    line = _line("mug")
+    line.option_values = ["blue", "red"]
+    line.musts = ["blue"]
+    line.prefs = ["blue"]
+    line.hard_musts = []
+    session._note_reply(line, {"reply": "any is fine"})
+    assert "blue" not in line.musts
+    assert "blue" not in line.prefs
+    assert agent.reply_relaxes("it doesn't matter")
+    assert agent.reply_relaxes("the blue one") is False
+    assert agent._option_named("blue", "blue please")
+    assert agent._option_named("red", "not red") is False
+
+
+def test_schema_words_fill_a_ceiling_and_a_page_size():
+    tool = agent.Tool(
+        "s",
+        "Find listings.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["q"],
+            "properties": {
+                "q": {"type": "string", "minLength": 1, "maxLength": 80},
+                "row_first": {"type": "integer", "minimum": 0},
+                "limit_bound": {"type": "integer", "minimum": 1, "maximum": 40},
+                "cost_ceiling": {"type": "integer", "minimum": 0},
+                "rank_by": {"type": "string", "enum": ["price_asc", "price_desc"]},
+            },
+        },
+    )
+    args = agent.fill_search(tool, {"text": "mug", "page": 1, "budget": 25, "cheap": True, "kind": "text"})
+    assert args["q"]
+    assert args["limit_bound"] == 40
+    assert args["cost_ceiling"] == 25
+    assert args["rank_by"] == "price_asc"
+
+
+def test_parameterless_closers_come_from_the_description():
+    pay = agent.Tool("p", "Place the order. The visit ends.", {"type": "object", "properties": {}})
+    stop = agent.Tool("s", "Decline without ordering. The visit ends.", {"type": "object", "properties": {}})
+    show = agent.Tool("v", "Show the basket and the total.", {"type": "object", "properties": {}})
+    assert agent.zero_intent(pay) == "buy"
+    assert agent.zero_intent(stop) == "stop"
+    away = agent.Tool("w", "Walk away without buying anything. This ends the visit.", {"type": "object", "properties": {}})
+    assert agent.zero_intent(away) == "stop"
+    assert agent.zero_intent(show) is None
+    roles = {pay.name: "zero", stop.name: "zero", show.name: "zero"}
+    agent.label_zero_closers([pay, stop, show], roles)
+    assert roles[pay.name] == "buy"
+    assert roles[stop.name] == "refuse"
+    assert roles[show.name] == "zero"
+
+
+def test_an_add_without_a_named_listing_is_not_sent():
+    tool = agent.Tool(
+        "hold",
+        "Hold a line.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["item_id"],
+            "properties": {"item_id": {"type": "string", "minLength": 1}},
+        },
+    )
+    seen = {"p-aaaaaaaaaaaa"}
+    invented = agent.prepare_call(
+        tool,
+        {},
+        {"op": "add", "lines": [{"id": "p-aaaaaaaaaaaa", "qty": 1}]},
+        seen,
+    )
+    assert invented is None
+    kept = agent.prepare_call(
+        tool,
+        {"item_id": "p-aaaaaaaaaaaa"},
+        {"op": "add", "lines": [{"id": "p-aaaaaaaaaaaa", "qty": 1}]},
+        seen,
+    )
+    assert kept == {"item_id": "p-aaaaaaaaaaaa"}
+
+
+def test_a_stop_choice_overrides_a_purchase_choice():
+    tool = agent.Tool(
+        "end",
+        "End the visit.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["choice"],
+            "properties": {"choice": {"type": "string", "enum": ["commit", "pass"]}},
+        },
+    )
+    prepared = agent.prepare_call(tool, {"choice": "commit"}, {"op": "decline", "mode": "pass"}, set())
+    assert prepared == {"choice": "pass"}
+    assert agent.empty_cart_note({"trouble_text": "BLANK_CART"})
+    assert agent.empty_cart_note({"trouble": "EMPTY"})
+
+
+def test_revealed_money_cap_and_blank_close():
+    assert agent.revealed_cap({"note": "the limit is 14993... pennies"}) == 14993
+    assert agent.revealed_cap({"note": "stay under 482 cents"}) == 482
+    assert agent.revealed_cap({"note": "all set"}) is None
+    assert agent.price_shifted({"note": "your pick has been repriced"}) is True
+    assert agent.price_shifted({"note": "all set"}) is False
+    assert agent.empty_cart_note({"status": "NOTHING_PACKED"}) is True
+    assert agent.empty_cart_note({"status": "BLANK_CART"}) is True
+    assert agent.empty_cart_note({"status": "ready"}) is False
+
+
+def test_wish_rows_become_the_plan():
+    plan = agent.parse_plan(
+        {
+            "wishes": [
+                {"name": "mini pc", "shelf": "Mini PC", "quantity": 2, "constraints": []},
+            ],
+            "budget": 12000,
+            "messages": 2,
+        },
+        "garbled brief that must not replace the shelf",
+    )
+    assert plan["from_model"] is True
+    assert plan["budget"] == {"amount": 12000, "scope": "total"}
+    assert plan["message_cap"] == 2
+    assert plan["items"][0]["queries"] == ["mini pc"]
+    assert plan["items"][0]["qty"] == 2
+
+
+def _session(query: str, tools: list[dict] | None = None) -> agent.Session:
+    problem = {
+        "environment": {
+            "binding": {},
+            "policy_view": {"query": query, "max_steps": 12, "tools": tools or []},
+        }
+    }
+    return agent.Session(problem)
+
+
+def test_refused_finish_updates_the_cap_and_retries():
+    session = _session("a mug")
+    session.plan["budget"] = {"amount": 5000, "scope": "total"}
+    line = _line("mug")
+    dear = _product("p-aaaaaaaaaaaa", price=4000, title="mug")
+    cheap = _product("p-bbbbbbbbbbbb", price=1500, title="mug")
+    for prod in (dear, cheap):
+        prod.from_search = True
+    line.pool = {dear.id: dear, cheap.id: cheap}
+    line.chosen = dear
+    line.held = True
+    line.paging_done = True
+    session.lines = [line]
+    session.cart = {dear.id: 1}
+    session.guard.last = ("pay", "{}")
+    note = {"ok": False, "detail": "budget is now 2000 pennies"}
+    assert agent.close_refused(note)
+    assert agent.revealed_cap(note) == 2000
+    assert session._absorb_close_note(note) is True
+    assert session.plan["budget"]["amount"] == 2000
+    assert session.buy_blocked is False
+    assert dear.id in line.blocked
+    assert line.swap_to is not None and line.swap_to.id == cheap.id
+    assert line.swap_phase == "remove"
+    assert session.guard.last is None
+    session.cart = {}
+    line.held = False
+    line.chosen = None
+    assert session._buy_intent() is None
+    moved = {"ok": False, "detail": "price changed to 3200"}
+    assert agent.price_shifted(moved)
+    assert agent.revealed_price(moved) == 3200
+    assert agent.close_refused({"error": "invalid_arguments"}) is False
+    assert agent.invalid_arguments({"error": "invalid_arguments"})
+    assert agent.invalid_arguments({"error": "price_invalidated"}) is False
+    assert agent.reply_relaxes("any will do")
+
+
+def test_unstated_words_do_not_veto_a_listing():
+    session = _session("a mug")
+    line = _line("mug")
+    green = _product("p-aaaaaaaaaaaa", price=10, color="green", title="mug")
+    green.from_search = True
+    line.pool = {green.id: green}
+    line.musts = ["color: blue"]
+    line.hard_musts = ["color: blue"]
+    session.lines = [line]
+    session._ground_line(line)
+    assert line.musts == []
+    assert any("blue" in pref for pref in line.prefs)
+    assert session._choose(line) is not None
+    assert session._choose(line).id == green.id
+    session.query = "a blue mug"
+    stated = _line("mug")
+    red = _product("p-bbbbbbbbbbbb", price=9, color="red", title="mug")
+    blue = _product("p-cccccccccccc", price=12, color="blue", title="mug")
+    for prod in (red, blue):
+        prod.from_search = True
+    stated.pool = {red.id: red, blue.id: blue}
+    stated.musts = ["color: blue"]
+    session.lines = [stated]
+    session._ground_line(stated)
+    assert any("blue" in must for must in stated.musts)
+    picked = session._choose(stated)
+    assert picked is not None and picked.id == blue.id
+
+
+def test_retries_stay_on_the_product_noun():
+    options = agent.query_options("large ceramic travel mug", ["blue"], "cup")
+    assert options[0].split()[0] == "blue"
+    assert "mug" in options
+    assert options[-1] == "cup"
+    bare = agent.query_options("large ceramic travel mug", ["blue"])
+    assert "mug" in bare
+    assert all(agent.phrase_anchored(option, "travel mug", "cup") for option in options)
+    assert agent.phrase_anchored("storage bins", "travel mug", "cup") is False
+    assert agent.phrase_anchored("cup", "travel mug", "cup") is True
+    tool = agent.Tool(
+        "s",
+        "Find listings.",
+        {
+            "type": "object",
+            "additionalProperties": False,
+            "required": ["q"],
+            "properties": {"q": {"type": "string", "minLength": 1, "maxLength": 80}},
+        },
+    )
+    prepared = agent.prepare_call(
+        tool,
+        {"q": "storage bins"},
+        {"op": "search", "text": "travel mug", "synonym": "cup"},
+        set(),
+    )
+    assert prepared is not None
+    assert "mug" in prepared["q"].split()
+    assert "storage" not in prepared["q"]
+    session = _session("ceramic mug")
+    session.search_tools = [tool]
+    line = agent.Line("ceramic mug", [], 1, ["ceramic mug"])
+    line.phrasing_tried = ["ceramic mug"]
+    line.paging_done = True
+    session.lines = [line]
+    session.order_by = time.monotonic() + 500
+    pending = session._untried_phrasing(line)
+    assert pending is not None and "mug" in pending.split()
+    assert session._may_decline() is False
+    session.order_by = time.monotonic() - 1
+    assert session._time_low()
+    assert session._may_decline() is True
+    assert session._pending_search() is None
+
+
+def test_cheapest_acceptable_listing_wins_when_price_matters():
+    session = _session("ceramic mug")
+    session.plan["pick"] = "cheapest"
+    line = _line("ceramic mug")
+    dear = _product("p-aaaaaaaaaaaa", price=40, title="ceramic mug", finish="shiny")
+    cheap = _product("p-bbbbbbbbbbbb", price=10, title="ceramic mug")
+    short = _product("p-cccccccccccc", price=4, title="ceramic mug")
+    short.numbers["stock"] = 0
+    for prod in (dear, cheap, short):
+        prod.from_search = True
+    line.pool = {dear.id: dear, cheap.id: cheap, short.id: short}
+    line.prefs = ["shiny"]
+    session.lines = [line]
+    assert session._wants_cheap()
+    assert agent.enough_stock(short, 1) is False
+    picked = session._choose(line)
+    assert picked is not None and picked.id == cheap.id
+
+
+def test_a_question_goes_out_before_a_stop():
+    session = _session(
+        "a mug",
+        [
+            {
+                "name": "a",
+                "description": "Send a message to the shopper and read the reply.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["words"],
+                    "properties": {"words": {"type": "string", "minLength": 1, "maxLength": 400}},
+                },
+            }
+        ],
+    )
+    assert session.ask_tool is not None
+    session.plan["message_cap"] = 3
+    session.plan["pick"] = "any"
+    session.plan["budget"] = None
+    line = _line("mug")
+    blue = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="mug")
+    red = _product("p-bbbbbbbbbbbb", price=12, hue="red", title="mug")
+    blue.from_search = True
+    red.from_search = True
+    line.pool = {blue.id: blue, red.id: red}
+    line.paging_done = True
+    session.lines = [line]
+    session.order_by = time.monotonic() + 500
+    assert session._torn(line)
+    assert session._should_ask(line)
+    question = session._question(line)
+    assert question is not None
+    assert "blue" in question and "red" in question
+    assert "hue" not in question.lower()
+    assert "_" not in question
+    session.asks_sent = 1
+    line.asked = False
+    line.last_keys = []
+    assert session._should_ask(line) is False
+    assert session._should_ask(line, stopping=True)
+    session.asks_sent = 2
+    assert session._should_ask(line, stopping=True) is False
+    session.order_by = time.monotonic() - 1
+    session.asks_sent = 0
+    line.last_keys = []
+    assert session._time_low()
+    assert session._should_ask(line, stopping=True) is False
+    assert session._pending_search() is None
+
+
+def _judged_session():
+    session = _session("a mug")
+    session.plan["pick"] = "any"
+    session.plan["budget"] = None
+    line = _line("mug")
+    first = _product("p-aaaaaaaaaaaa", price=10, title="mug")
+    second = _product("p-bbbbbbbbbbbb", price=12, title="mug")
+    for prod in (first, second):
+        prod.from_search = True
+    line.pool = {first.id: first, second.id: second}
+    line.paging_done = True
+    line.chosen = first
+    session.lines = [line]
+    return session, line, first, second
+
+
+def test_the_strongest_model_checks_the_pick_once_and_only_moves_it():
+    session, line, first, second = _judged_session()
+    asked = []
+
+    def fake(role, messages, tools, force):
+        asked.append(role)
+        return {"choices": [{"message": {"content": json.dumps({"holds": False, "missing": ["blue"]})}}]}
+
+    session._complete = fake  # type: ignore[assignment]
+    assert agent._LANE_ORDER["final"] == ("spare",)
+    # An objection with another acceptable listing moves the pick.
+    assert session._final_pass(line) is False
+    assert asked == ["final"]
+    assert first.id in line.blocked
+    line.chosen = session._choose(line)
+    assert line.chosen is not None and line.chosen.id == second.id
+    # With no other listing left the objection never ends in a stop.
+    assert session._final_pass(line) is True
+    assert asked == ["final", "final"]
+    # A listing is read once.
+    assert session._final_pass(line) is True
+    assert asked == ["final", "final"]
+
+
+def test_a_silent_judge_does_not_block_the_pick():
+    session, line, first, _second = _judged_session()
+    session._complete = lambda *args, **kwargs: None  # type: ignore[assignment]
+    assert session._final_pass(line) is True
+    assert first.id not in line.blocked
+
+
+def test_every_model_client_has_a_lane_that_runs():
+    used = {lane for lanes in agent._LANE_ORDER.values() for lane in lanes}
+    assert used == {"light", "heavy", "spare"}
+    assert "spare" in agent._LANE_ORDER["extract"]
+    assert agent._ROLE_BUDGET["final"] <= 2
+
+
+def test_a_close_match_is_taken_when_time_is_short():
+    session = _session("network card for my router")
+    line = _line("mobile network card")
+    prod = _product("p-aaaaaaaaaaaa", price=10, title="card for wifi")
+    prod.from_search = True
+    line.pool = {prod.id: prod}
+    line.base_query = "mobile network card"
+    line.paging_done = True
+    session.lines = [line]
+    session.order_by = time.monotonic() + 500
+    session.endgame = False
+    assert session._qualifies(prod, line) is False
+    session.order_by = time.monotonic() - 1
+    assert session._time_low()
+    assert session._qualifies(prod, line) is True
+    assert session._choose(line) is not None
+
+
+def test_a_cart_row_never_sets_a_price():
+    session = _session("a mug")
+    line = _line("mug")
+    prod = _product("p-aaaaaaaaaaaa", price=1457, title="mug")
+    prod.from_search = True
+    line.pool = {prod.id: prod}
+    session.lines = [line]
+    session._ingest({"current_selection": [{"item_id_code": "p-aaaaaaaaaaaa", "units_total": 1}]}, "cart", line)
+    assert prod.price == 1457
+
+
+def test_a_kind_match_only_breaks_a_tie():
+    session = _session("network card")
+    session.plan["pick"] = "cheapest"
+    line = _line("network card")
+    line.base_query = "network card"
+    plain = _product("p-aaaaaaaaaaaa", price=60, title="wall charger")
+    plain.texts.append("works with a network card slot")
+    plain.tokens |= agent.tokens("works with a network card slot")
+    card = _product("p-bbbbbbbbbbbb", price=60, title="network card")
+    dear = _product("p-cccccccccccc", price=900, title="network card")
+    for prod in (plain, card, dear):
+        prod.from_search = True
+    line.pool = {plain.id: plain, card.id: card, dear.id: dear}
+    line.paging_done = True
+    session.lines = [line]
+    picked = session._choose(line)
+    assert picked is not None and picked.id == card.id
+
+
+def test_a_sold_out_listing_is_never_chosen_even_when_stock_is_not_required():
+    session = _session("a mug")
+    session.plan["in_stock_only"] = False
+    line = _line("mug")
+    sold = _product("p-aaaaaaaaaaaa", price=5, title="mug")
+    sold.stock = False
+    short = _product("p-bbbbbbbbbbbb", price=6, title="mug")
+    short.numbers["stock"] = 0
+    line.qty = 2
+    ok = _product("p-cccccccccccc", price=9, title="mug")
+    ok.numbers["stock"] = 5
+    for prod in (sold, short, ok):
+        prod.from_search = True
+    line.pool = {prod.id: prod for prod in (sold, short, ok)}
+    line.paging_done = True
+    session.lines = [line]
+    picked = session._choose(line)
+    assert picked is not None and picked.id == ok.id
+    assert session._qualifies(sold, line) is False
+
+
+def test_a_short_clock_buys_the_best_acceptable_listing_and_does_not_decline():
+    session = _session("a mug")
+    line = _line("mug")
+    good = _product("p-aaaaaaaaaaaa", price=5, title="mug")
+    dear = _product("p-bbbbbbbbbbbb", price=9, title="mug")
+    for prod in (good, dear):
+        prod.from_search = True
+    line.pool = {good.id: good, dear.id: dear}
+    line.paging_done = True
+    session.lines = [line]
+    session.plan["pick"] = "cheapest"
+    session.search_tools = ["search"]
+    session.order_by = time.monotonic() - 1
+    assert session._time_low()
+    assert session._acceptable_seen() is True
+    assert session._may_decline() is False
+    assert session._choose(line).id == good.id
+    line.pool = {}
+    assert session._acceptable_seen() is False
+    assert session._may_decline() is True
+
+
+def test_a_listing_field_the_shopper_named_must_not_hold_another_value():
+    held = _product("p-aaaaaaaaaaaa", price=5, title="rice")
+    held.nested = {"bag size": "single", "organic": "yes"}
+    other = _product("p-bbbbbbbbbbbb", price=6, title="rice")
+    other.nested = {"bag size": "wholegrain"}
+    request = "Plain flour, wholegrain bag size, pls."
+    assert agent.field_clash(held, request) is True
+    assert agent.field_clash(other, request) is False
+    volts = _product("p-cccccccccccc", price=7, title="hub")
+    volts.nested = {"rated voltage": "110 v"}
+    assert agent.field_clash(volts, "a hub with 220v rated voltage") is True
+    assert agent.field_clash(volts, "a hub with a rated voltage of 100 or more") is False
+
+
+def test_a_named_field_decides_a_requirement_before_free_text():
+    prod = _product("p-aaaaaaaaaaaa", price=5, title="chip", note="fox z9 family")
+    prod.nested = {"chip family model": "q4-7300"}
+    assert agent.text_requirement_status(prod, "chip family model: fox z9") == "no"
+    prod.nested = {"chip family model": "fox z9-7680"}
+    assert agent.text_requirement_status(prod, "chip family model: fox z9") == "yes"
+
+
+def test_the_next_page_follows_a_start_number_the_reply_gives():
+    reply = {"matches_list": [{}, {}, {}], "tally_number": 382, "onward": 3}
+    assert agent.next_offset(reply, 0, 3) == 3
+    assert agent.next_offset({"matches_list": [{}] * 10, "count": 10}, 0, 10) is None
+    assert agent.next_offset(reply, 0, 0) is None
+
+
+def test_words_after_the_product_name_become_hints_but_a_refusal_does_not():
+    assert agent.request_hints("Garden hose, flexible brass fittings, pls.", "hose") == ["flexible brass fittings"]
+    assert agent.request_hints("A kettle with a copper base plate, pls.", "kettle") == ["copper base plate"]
+    assert agent.request_hints("A stool that comes with no cushion fitted.", "stool") == []
