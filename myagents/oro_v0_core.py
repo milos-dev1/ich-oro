@@ -179,6 +179,13 @@ _ATTR_SLOT_WORDS = frozenset(
     version edition generation variant sort fit
     """.split()
 )
+# Slot names that are followed by a value, so a phrase that opens with one is a value and not an item.
+_VALUE_SLOTS = frozenset(
+    """
+    brand color colour size material finish style type kind voltage amperage wattage pattern fabric occasion
+    season gender
+    """.split()
+)
 # Parts and settings that are fine inside a phrase but are not a thing to buy on their own.
 _PART_WORDS = frozenset(
     """
@@ -2873,8 +2880,8 @@ def _spoken_clean(text: str) -> str:
 
 
 def _trim_product(kept: list[str]) -> list[str]:
-    """Drop everything up to a slot word inside the phrase. A slot word that opens the phrase names a value,
-    so the phrase is refused, and so is one that ends on a slot word."""
+    """Drop everything up to a slot word inside the phrase. A value slot that opens the phrase is followed by a
+    value, so the phrase is refused, and so is one that ends on a slot word."""
 
     kept = list(kept)
     while kept and kept[-1] in _PHRASE_JOIN:
@@ -2883,7 +2890,10 @@ def _trim_product(kept: list[str]) -> list[str]:
         kept.pop()
     for index in range(len(kept) - 2, -1, -1):
         if kept[index] in _ATTR_SLOT_WORDS:
-            kept = kept[index + 1 :] if index > 0 else []
+            if index > 0:
+                kept = kept[index + 1 :]
+            elif kept[0] in _VALUE_SLOTS:
+                kept = []
             break
     while kept and kept[0] in _PHRASE_JOIN:
         kept.pop(0)
@@ -3623,7 +3633,7 @@ def _wish_items(obj: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def parse_plan(obj: Any, query: str, product: str = "") -> dict[str, Any]:
+def parse_plan(obj: Any, query: str, product: str = "", trusted: bool = False) -> dict[str, Any]:
     if not isinstance(obj, dict):
         return default_plan(query)
     from_wishes = False
@@ -3697,8 +3707,12 @@ def parse_plan(obj: Any, query: str, product: str = "") -> dict[str, Any]:
     if isinstance(cap, bool) or not isinstance(cap, (int, float)):
         cap = 3
     if not from_wishes and len(items) == 1:
-        extracted_item = product or str(fallback_extract(query).get("item") or "")
         anchor_label = str(items[0].get("label") or "")
+        label_valid = bool(product_phrase(anchor_label))
+        if trusted or not label_valid:
+            extracted_item = product or str(fallback_extract(query).get("item") or "")
+        else:
+            extracted_item = ""
         if product_noun(extracted_item) and not phrase_anchored(anchor_label, extracted_item, also):
             items[0]["label"] = extracted_item[:60]
             rebuilt = build_queries(extracted_item, [], also or None)
@@ -4666,11 +4680,7 @@ class Session:
         if len(items) == 1 and product:
             row = items[0]
             label = str(row.get("label") or "")
-            keep_label = (
-                not extracted.get("from_model")
-                and bool(product_phrase(label, self.query))
-                and phrase_anchored(label, product, extracted.get("synonym") or "", category)
-            )
+            keep_label = not extracted.get("from_model") and bool(product_phrase(label))
             if not keep_label:
                 queries = build_queries(product, self.attributes, extracted.get("synonym"), category)
                 if queries:
@@ -4777,7 +4787,12 @@ class Session:
         )
         raw_brief = (message_of(data).get("content") if data else "") or ""
         parsed = parse_json_blob(raw_brief)
-        self.plan = parse_plan(parsed, self.query, str(self.extract.get("product") or ""))
+        self.plan = parse_plan(
+            parsed,
+            self.query,
+            str(self.extract.get("product") or ""),
+            bool(self.extract.get("from_model")),
+        )
 
     def _build_lines(self) -> None:
         self.lines = []
@@ -4913,9 +4928,16 @@ class Session:
         for line in self.lines:
             line.qty = max(1, min(line.qty, ceiling))
 
+    def _is_wider(self, line: Line, text: str) -> bool:
+        """True for the broad category word, which is only tried when nothing was found at all."""
+
+        core = self._core_word(line) or ""
+        wider = " ".join(content_words(line.category or "")) or category_of(core)
+        return bool(wider) and " ".join(content_words(text)) == wider and wider != core
+
     def _ensure_second_phrasing(self, line: Line) -> None:
         broader = _broader_phrase(line.base_query or line.label)
-        if not broader or broader in line.queries:
+        if not broader or broader in line.queries or self._is_wider(line, broader):
             return
         if line.queries:
             line.queries.insert(1, broader)
@@ -6313,11 +6335,12 @@ class Session:
 
     def _untried_phrasing(self, line: Line) -> str | None:
         for query in line.queries:
-            if query and query not in line.phrasing_tried:
+            if query and query not in line.phrasing_tried and not (self._is_wider(line, query) and line.pool):
                 return query
         broader = _broader_phrase(line.base_query or line.label)
         if broader and broader not in line.phrasing_tried and broader not in line.queries:
-            return broader
+            if not (self._is_wider(line, broader) and line.pool):
+                return broader
         return None
 
     def _shown_listing(self, line: Line) -> bool:
@@ -6861,6 +6884,8 @@ class Session:
         if not nxt or nxt == current or nxt in line.phrasing_tried:
             return False
         if not query_ok(nxt) or not phrase_anchored(nxt, line.base_query or line.label, line.synonym, line.category):
+            return False
+        if self._is_wider(line, nxt) and (line.pool or line.seen_any):
             return False
         if nxt not in line.queries:
             line.queries.append(nxt)
