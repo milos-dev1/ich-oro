@@ -1596,6 +1596,53 @@ def _process_window(text: str) -> bool:
     return bool(re.search(r"\b(?:messages?|steps?)\b", text, re.I))
 
 
+_SPOKEN_KIND = {
+    "at most": "max", "no more than": "max", "not more than": "max", "up to": "max", "maximum of": "max",
+    "under": "max", "below": "max", "less than": "max", "or under": "max", "or less": "max",
+    "or fewer": "max", "or below": "max", "or lower": "max", "or smaller": "max",
+    "at least": "min", "no less than": "min", "not less than": "min", "no fewer than": "min",
+    "minimum of": "min", "over": "min", "above": "min", "more than": "min", "or over": "min",
+    "or more": "min", "or above": "min", "or higher": "min", "or larger": "min", "or bigger": "min",
+}
+_SPOKEN_STRICT = frozenset({"under", "below", "less than", "over", "above", "more than"})
+_SPOKEN_BOUND_BEFORE = re.compile(
+    r"\b(?P<op>at most|at least|no more than|not more than|no less than|not less than|no fewer than|up to|"
+    r"maximum of|minimum of|less than|more than)\s+(?P<num>\d+(?:\.\d+)?)\b",
+    re.I,
+)
+_SPOKEN_BOUND_AFTER = re.compile(
+    r"\b(?P<num>\d+(?:\.\d+)?)\s*(?:[A-Za-z/%]{1,12}\s+)?"
+    r"(?P<op>at\s+most|at\s+least|or\s+(?:under|less|fewer|below|lower|smaller|over|more|above|higher|larger|bigger))\b",
+    re.I,
+)
+_PROP_CUT = re.compile(r"[,;]|\b(?:and|with|where|plus|that|having|has|which|whose|then|also)\b", re.I)
+
+
+_MONEY_AFTER = re.compile(
+    r"^\s*(?:%|percent|per\s*cent|usd|us\b|eur|gbp|cents?|pennies|penny|dollars?|pounds?|euros?|bucks|messages?|steps?|replies|turns)\b|^\s*%",
+    re.I,
+)
+_TALK_PROPS = frozenset("whole lot total together come budget cost costing price pay spend tell see look looks like love part plain stragglers adrift gaps hold".split())
+
+
+def _spoken_ok(raw: str, end: int, prop: str) -> bool:
+    """A limit on a product trait, not on money, messages or steps."""
+
+    if not prop or _MONEY_AFTER.search(raw[end : end + 24]):
+        return False
+    words = set(prop.lower().split())
+    return not (words & _TALK_PROPS) and not (words & _PROCESS_WORDS)
+
+
+def _prop_before(raw: str, start: int) -> str:
+    """The property words just before a spoken limit."""
+
+    window = raw[max(0, start - 48) : start]
+    window = re.sub(r"(?:\b(?:is|are|of|to be|be|should|must|needs?|has to|the|a|an)|[:=])\s*$", " ", window.strip(), flags=re.I)
+    window = _PROP_CUT.split(window)[-1]
+    return window.strip()
+
+
 def parse_bounds(text: str) -> list[Bound]:
     """Numeric caps and floors, including symbols, phrases, and *_max/*_min keys."""
 
@@ -1649,6 +1696,18 @@ def parse_bounds(text: str) -> list[Bound]:
         re.I,
     ):
         add("min", float(match.group(1)), raw[max(0, match.start() - 32) : match.start()])
+
+    for match in _SPOKEN_BOUND_BEFORE.finditer(raw):
+        if not _spoken_ok(raw, match.end(), _prop_before(raw, match.start())):
+            continue
+        word = match.group("op").lower()
+        add(_SPOKEN_KIND[word], float(match.group("num")), _prop_before(raw, match.start()), strict=word in _SPOKEN_STRICT)
+
+    for match in _SPOKEN_BOUND_AFTER.finditer(raw):
+        if not _spoken_ok(raw, match.start("num") + len(match.group("num")), _prop_before(raw, match.start())):
+            continue
+        word = " ".join(match.group("op").lower().split())
+        add(_SPOKEN_KIND[word], float(match.group("num")), _prop_before(raw, match.start()), strict=word in _SPOKEN_STRICT)
 
     for match in re.finditer(
         r"(?:[$£€]\s*(\d+(?:\.\d+)?)|(\d+(?:\.\d+)?)\s*(?:dollars?|pennies|cents?))\b",
@@ -2365,7 +2424,7 @@ def requirement_status(prod: "Product", line: "Line") -> str:
 
 
 _HINT_RE = re.compile(
-    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
+    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
     re.I,
 )
 
@@ -2385,12 +2444,16 @@ def request_hints(request: str, noun: str | None) -> list[str]:
         return found
 
     def take(tail: str) -> None:
-        tail = tail.split(",")[0]
+        tail = re.split(r",|\b(?:and|plus|but)\b", tail)[0]
         if bound_kind(tail) or re.match(r"\s*(?:no|not|none|nil|without|zero)\b", tail, re.I):
             return
         if re.search(r"\d", tail) and re.search(r"\b(?:better|more|less|under|over|least|most|up|below|above)\b", tail, re.I):
             return
-        words = [w for w in content_words(tail) if w not in _PROCESS_WORDS and w not in _NOISE and w not in _POLITE][:4]
+        words = [
+            w
+            for w in (x.lower() for x in _WORD.findall(tail))
+            if (w.isdigit() or w in content_words(w)) and w not in _PROCESS_WORDS and w not in _NOISE and w not in _POLITE
+        ][:5]
         if not words or (len(words) == 1 and (words[0].isdigit() or len(words[0]) < 4)):
             return
         if any(w in _CHATTER or w in _TALK for w in words):
@@ -2399,18 +2462,20 @@ def request_hints(request: str, noun: str | None) -> list[str]:
         if phrase not in found:
             found.append(phrase)
 
+    listed = len(re.findall(r"\b\d+\s*x\s", request)) >= 2
     for sentence in _sentence_parts(request):
         if _processish(sentence):
             continue
         for match in _HINT_RE.finditer(sentence):
-            if same_word(noun, tokens(sentence[: match.start()])):
+            before = re.split(r"\b\d+\s*x\s", sentence[: match.start()])[-1]
+            if same_word(noun, tokens(before)):
                 take(match.group(1))
         clauses = sentence.split(",")
         for index, clause in enumerate(clauses[:-1]):
             if same_word(noun, tokens(clause)) and not _HINT_RE.search(clause):
                 take(clauses[index + 1])
         wanted = re.match(r"\W*(?:i\s+(?:want|need|would\s+like)|give\s+me|make\s+it|i'd\s+like)\s+(.*)", sentence, re.I)
-        if wanted and not same_word(noun, tokens(wanted.group(1))):
+        if wanted and not listed and not same_word(noun, tokens(wanted.group(1))):
             take(wanted.group(1))
     return found[:3]
 
@@ -2500,7 +2565,7 @@ def model_room(elapsed: float, timeout: float, *, closing: bool) -> bool:
 
 
 def _sentence_parts(text: str) -> list[str]:
-    return [part.strip() for part in re.split(r"[\n.!?]+", str(text or "")) if part.strip()]
+    return [part.strip() for part in re.split(r"[\n!?]+|\.(?=\s|$)", str(text or "")) if part.strip()]
 
 
 def _negated(sentence: str, start: int) -> bool:
@@ -4205,6 +4270,9 @@ class Session:
                 for bound in parse_bounds(self.query):
                     if not bound.prop or bound.prop in _PRICE_WORDS:
                         line.bounds.append(bound)
+                for bound in parse_bounds(self._line_text(line)):
+                    if bound.prop and bound.prop not in _PRICE_WORDS:
+                        line.bounds.append(bound)
                 for trait in parse_traits(self._line_text(line)):
                     plain = _plain_trait(trait)
                     if plain and plain not in line.musts:
@@ -5352,11 +5420,15 @@ class Session:
     def _loose_open(self, prod: Product, line: Line) -> list[str]:
         """Stated traits the listing neither shows in a field nor names anywhere in its text."""
 
-        return [
+        silent = [
             claim
             for claim, state in self._claim_states(prod, line)
             if state != "yes" and not self._text_shows(prod, line, claim)
         ]
+        for bound in line.bounds:
+            if bound.prop and bound_status(prod, bound) != "yes":
+                silent.append(f"{bound.prop}: {bound.kind} {bound.number:g}")
+        return silent
 
     def _fully_shown(self, line: Line) -> bool:
         """True when some listing of the line is stocked, fits, and shows every stated trait."""
@@ -5387,11 +5459,13 @@ class Session:
         if not self.strict:
             return True
         states = self._claim_states(prod, line)
-        if not states:
+        if any(bound.prop and bound_status(prod, bound) == "no" for bound in line.bounds):
+            return False
+        if not states and not any(bound.prop for bound in line.bounds):
             return True
         if any(state == "no" for _claim, state in states):
             return False
-        if not line.hard_musts and not line.musts:
+        if not line.hard_musts and not line.musts and not any(bound.prop for bound in line.bounds):
             return False
         silent = self._loose_open(prod, line)
         if not silent:
