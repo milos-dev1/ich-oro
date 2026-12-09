@@ -56,12 +56,14 @@ _LANE_ORDER = {
     "extract": ("light", "heavy", "spare"),
     "brief": ("heavy", "light", "spare"),
     "roles": ("heavy", "light", "spare"),
-    "judge": ("light",),
+    "judge": ("heavy", "light"),
     "final": ("spare",),
     "switch": ("light",),
     "fill": ("light",),
     "repair": ("light",),
 }
+_CALL_CAP = 36
+_DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
 _ROLE_BUDGET = {
     "extract": 2,
     "brief": 1,
@@ -1943,6 +1945,13 @@ def field_clash(prod: "Product", request: str) -> bool:
             continue
         if not nested and not any(_names_a_value(spoken, i, span) for i in at):
             continue
+        if re.search(r"[,;/]", raw):
+            items = [part for part in re.split(r"[,;/]", raw) if part.strip()]
+            if any(
+                all(same_word(w.lower(), heard) for w in _WORD.findall(part) if w.lower() not in _FUNCTION_WORDS)
+                for part in items
+            ):
+                continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
             return True
     return False
@@ -3368,6 +3377,7 @@ class Session:
         self.sold_titles: set[str] = set()
         self.strict = strict_request(self.query)
         self.calls = 0
+        self.rescues = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -3701,10 +3711,32 @@ class Session:
                         if line.chosen is None and line.pool:
                             line.chosen = self._choose(line)
 
-    def _complete(self, role: str, messages: list[dict[str, Any]], tools: list[Tool] | None, force: str | None) -> Any:
+    def _capped(self) -> bool:
+        return self.calls >= _CALL_CAP
+
+    def _enter_cap(self) -> None:
+        """At the model-call ceiling the episode only finishes: no more asking or extra reads."""
+
+        self.endgame = True
+        self.order_by = min(self.order_by, time.monotonic())
+        for line in self.lines:
+            line.paging_done = True
+            line.rescan = False
+
+    def _complete(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+        tools: list[Tool] | None,
+        force: str | None,
+        lanes: tuple[str, ...] | None = None,
+    ) -> Any:
+        if self._capped():
+            self._enter_cap()
+            return None
         if not self.budget.allow(role) or time.monotonic() >= self.hard_stop:
             return None
-        lanes = _LANE_ORDER.get(role, ("light",))
+        lanes = lanes or _LANE_ORDER.get(role, ("light",))
         closing = role in ("final", "repair")
         for lane in lanes:
             client = CLIENTS[lane]
@@ -3723,6 +3755,7 @@ class Session:
                     body["tool_choice"] = "auto"
             data = client.post("/inference/chat/completions", json_data=body)
             self.budget.hit(role)
+            self.calls += 1
             if data:
                 return data
             time.sleep(random.random() * 0.05)
@@ -4300,7 +4333,7 @@ class Session:
                         continue
                     if not self._final_pass(line):
                         line.blocked.add(line.chosen.id)
-                        line.chosen = None
+                        line.chosen = self._choose(line)
                         break
                     return {
                         "op": "add",
@@ -4344,7 +4377,28 @@ class Session:
         question = self._stop_question()
         if question is not None:
             return question
+        rescued = self._rescue_intent()
+        if rescued is not None:
+            return rescued
         return self._decline_intent()
+
+    def _rescue_intent(self) -> dict[str, Any] | None:
+        """Before any refusal, an acceptable listing that was seen is carted instead."""
+
+        if self.rescues >= 6 or self._budget_impossible() or not self._acceptable_seen():
+            return None
+        changed = False
+        for line in self.lines:
+            if line.held:
+                continue
+            if line.chosen is None or line.chosen.id in line.blocked:
+                line.chosen = self._choose(line)
+                changed = line.chosen is not None or changed
+        if not changed and not any(line.chosen and not line.held for line in self.lines):
+            return None
+        self.rescues += 1
+        self.pending_check = None
+        return self._close_intent()
 
     def _final_judge(self, line: Line, prod: Product) -> bool | None:
         requirements: list[str] = []
@@ -5495,7 +5549,9 @@ class Session:
         if force:
             model_args, proposed = {}, None
         else:
-            model_args, proposed = self._fill(tool, intent)
+            model_args, proposed = {}, None
+            if not self._plan_covers(tool, intent):
+                model_args, proposed = self._fill(tool, intent)
         resolved = outbound_call(proposed, model_args, self.tools, self.seen, intent)
         if resolved is None and not force and intent.get("op") != "add":
             repaired = self._repair(tool, model_args, intent)
@@ -5575,6 +5631,21 @@ class Session:
         owner.query = sent
         if sent not in owner.queries:
             owner.queries.append(sent)
+
+    def _plan_covers(self, tool: Tool, intent: dict[str, Any]) -> bool:
+        """True when the plan alone already yields a valid call, so no model fill is needed."""
+
+        if self._capped():
+            self._enter_cap()
+            return True
+        if intent.get("op") not in _DETERMINISTIC_OPS:
+            return False
+        own = structural_args(tool, intent, self.seen)
+        if intent.get("op") == "add":
+            return bool(own) and mentions_id(own, self.seen) and prepare_call(tool, own, intent, self.seen) is not None
+        if not own and tool.params and any(param.required for param in tool.params.values()):
+            return False
+        return prepare_call(tool, own, intent, self.seen) is not None
 
     def _fill(self, tool: Tool, intent: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         payload = {
