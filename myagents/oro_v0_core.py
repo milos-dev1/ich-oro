@@ -2099,6 +2099,19 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text).lower())
 
 
+_KIN_GROUPS = (frozenset({"cpu", "processor", "chipset"}),)
+
+
+def _kin_words(words: set[str]) -> set[str]:
+    """The spoken words plus the field names that mean the same part."""
+
+    out = set(words)
+    for group in _KIN_GROUPS:
+        if any(same_word(w, group) for w in words):
+            out |= group
+    return out
+
+
 def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str] | None = None) -> str:
     """yes, no, or unsure for one stated trait, read from the named fields of the listing.
 
@@ -2110,7 +2123,7 @@ def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str]
     say = [w for w in content_words(f"{prop} {value}" if has_prop else claim) if w not in _PROCESS_WORDS]
     if not say:
         return "yes"
-    sayset = set(say)
+    sayset = _kin_words(set(say))
     either = bool(re.search(r"\bor\b", claim, re.I))
     named = False
     pairs = field_pairs(prod)
@@ -2159,7 +2172,7 @@ def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str]
 def claim_named(prod: "Product", claim: str, noun: set[str]) -> bool:
     """True when some named field of the listing is the one the trait speaks about."""
 
-    sayset = {w for w in content_words(claim.replace(":", " ")) if w not in _PROCESS_WORDS}
+    sayset = _kin_words({w for w in content_words(claim.replace(":", " ")) if w not in _PROCESS_WORDS})
     for key, _raw in field_pairs(prod):
         key_words = [
             w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun
