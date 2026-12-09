@@ -2424,7 +2424,7 @@ def requirement_status(prod: "Product", line: "Line") -> str:
 
 
 _HINT_RE = re.compile(
-    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
+    r"\b(?:with|having|featuring|that\s+has|that\s+have|which\s+has|which\s+have|that'?s|that\s+is|which\s+is|running|powered\s+by|made\s+of|made\s+from|including|containing|equipped\s+with|fitted\s+with|comes?\s+with|finished\s+in)\s+(?:a|an|the|some)?\s*([^,.;:!?\n]{3,60})",
     re.I,
 )
 
