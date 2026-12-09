@@ -1470,3 +1470,12 @@ def test_stated_steps_reads_plain_allowance():
     assert agent.stated_steps("I walked 20 steps to the shop and 30 steps back.") is None
     assert agent.stated_steps("You've got 46 steps to do the lot... no more than that.") == 46
     assert agent.stated_steps("No numbers here.") is None
+
+
+def test_counted_items_and_numeric_limits_are_read_from_plain_wording():
+    found = agent.list_items("Get me 1 chest of drawers from the shop, then 2 dust plugs with a lightning plug type.")
+    assert found == [("chest of drawers", 1), ("dust plugs", 2)]
+    assert agent.list_items("My 3 kids are loud and I have 37 steps.") == []
+    bound = agent.parse_bounds("a processor speed of 4.3 GHz at most")[0]
+    assert (bound.kind, bound.number, bound.prop) == ("max", 4.3, "processor speed")
+    assert [b for b in agent.parse_bounds("under 4450 cents in total") if b.prop] == []

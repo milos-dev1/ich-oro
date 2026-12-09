@@ -2467,7 +2467,7 @@ def request_hints(request: str, noun: str | None) -> list[str]:
         if _processish(sentence):
             continue
         for match in _HINT_RE.finditer(sentence):
-            before = re.split(r"\b\d+\s*x\s", sentence[: match.start()])[-1]
+            before = re.split(r"\b\d{1,2}\s+(?:x\s+)?(?=[A-Za-z])", sentence[: match.start()])[-1]
             if same_word(noun, tokens(before)):
                 take(match.group(1))
         clauses = sentence.split(",")
@@ -2625,6 +2625,69 @@ def _processish(sentence: str) -> bool:
     return len(marked) * 2 >= len(words)
 
 
+_LIST_ITEM = re.compile(r"(?:^|[,;.]|\b(?:then|and|plus|also|get\s+me|order|need|want|buy|add)\s)\s*(\d{1,2})\s*(x\s+)?(?=[A-Za-z])", re.I)
+_LIST_CUT = re.compile(
+    r"[,;:.()]|\b(?:with|where|that|that's|which|whose|in|on|from|running|having|has|for|by|at|and\s+\d|then|plus|to\s+go|if|so|but)\b",
+    re.I,
+)
+_LIST_SKIP = frozenset("usd cents cent pennies penny dollars dollar messages message steps step replies turns kids children years minutes hours days pm am".split())
+
+
+_LIST_FILL = frozenset("piece pieces item items set sets pair pairs unit units".split())
+_LIST_JOIN = frozenset({"of", "and"})
+
+
+def _counted_phrase(head: str) -> str:
+    """Product words of a counted entry; 'piece of hardware' and 'chest of drawers' keep their nouns."""
+
+    words = [w.lower() for w in _WORD.findall(head) if not w.isdigit()]
+    while words and (words[0] in _NOISE and words[0] not in _LIST_JOIN or words[0] in _LIST_FILL and len(words) > 2 and words[1] == "of"):
+        words.pop(0)
+        if words and words[0] == "of":
+            words.pop(0)
+    while words and (words[-1] in _LIST_FILL and len(words) > 1 or words[-1] in _NOISE or words[-1] in _LIST_JOIN):
+        words.pop()
+    kept: list[str] = []
+    for word in words:
+        if word in _PROCESS_WORDS or (word in _NOISE and word not in _LIST_JOIN):
+            break
+        kept.append(word)
+        if len(kept) >= 5:
+            break
+    while kept and kept[-1] in _LIST_JOIN:
+        kept.pop()
+    return _usable_phrase(kept) if kept else ""
+
+
+def list_items(text: str) -> list[tuple[str, int]]:
+    """Counted product phrases such as '2 dust plugs with a lightning plug type'."""
+
+    found: list[tuple[str, int]] = []
+    raw = str(text or "")
+    marked = bool(re.search(r"\b\d{1,2}\s*x\s+[A-Za-z]", raw, re.I))
+    for match in _LIST_ITEM.finditer(raw):
+        count = int(match.group(1))
+        if count < 1:
+            continue
+        tail = raw[match.end() : match.end() + 90]
+        head = _LIST_CUT.split(tail, maxsplit=1)[0]
+        first = (_WORD.findall(head) or [""])[0].lower()
+        if first in _LIST_SKIP or first in _NOISE and first not in ("one",):
+            continue
+        before = raw[max(0, match.start() - 14) : match.start() + 1].lower()
+        if re.search(r"\b(?:over|than|under|above|below|about|around|least|most|only|just|every|past|after)\s*$", before):
+            continue
+        phrase = _counted_phrase(head)
+        if not phrase or any(word in _LIST_SKIP or word in _PROCESS_WORDS for word in phrase.split()):
+            continue
+        found.append((phrase, count))
+    if not found:
+        return []
+    if marked or len(found) >= 2:
+        return found
+    return found if re.search(r"\b(?:get\s+me|order|buy|add|i'?d\s+like|looking\s+for|i\s+need|i\s+want)\s+\d", raw, re.I) else []
+
+
 def fallback_extract(query: str) -> dict[str, Any]:
     """Product phrase from an intent sentence, skipping chit-chat and process lines."""
 
@@ -2652,6 +2715,24 @@ def fallback_extract(query: str) -> dict[str, Any]:
                 "anchored": False,
                 "from_model": False,
             }
+    counted = list_items(raw)
+    if counted:
+        names: list[str] = []
+        counts: list[int] = []
+        for phrase, count in counted:
+            if phrase not in names:
+                names.append(phrase)
+                counts.append(count)
+        return {
+            "item": names[0],
+            "attributes": [],
+            "quantity": counts[0],
+            "budget": find_budget(raw),
+            "lines": names,
+            "counts": counts,
+            "anchored": True,
+            "from_model": False,
+        }
     best = ""
     best_score = -1
     anchored = False
@@ -3068,12 +3149,13 @@ def default_plan(query: str) -> dict[str, Any]:
     if not lines and phrase_ok(str(extracted.get("item") or "")):
         lines = [str(extracted["item"])]
     items = []
-    for phrase in lines:
+    counts = extracted.get("counts") or []
+    for index, phrase in enumerate(lines):
         items.append(
             {
                 "label": phrase[:60] or "item",
                 "musts": [],
-                "qty": 1,
+                "qty": counts[index] if index < len(counts) and extracted["lines"] else 1,
                 "queries": [phrase],
             }
         )
@@ -4258,9 +4340,27 @@ class Session:
         picked = [s for s in pieces if noun and same_word(noun, tokens(s))]
         return ". ".join(picked)
 
+    def _shared_traits(self) -> list[str]:
+        """A brand named for the whole order, in a sentence that names no single item."""
+
+        if len(self.lines) < 2:
+            return []
+        nouns = [self._core_word(line) for line in self.lines]
+        found: list[str] = []
+        for sentence in _sentence_parts(self.query):
+            if _processish(sentence) or any(noun and same_word(noun, tokens(sentence)) for noun in nouns):
+                continue
+            for trait in parse_traits(sentence):
+                prop, value = split_constraint(trait)
+                plain = _plain_trait(trait)
+                if plain and prop.lower().split()[-1:] == ["brand"] and len(prop.split()) <= 2 and plain not in found:
+                    found.append(plain)
+        return found
+
     def _attach_requirements(self) -> None:
         """Numeric caps and stated traits from the request. A raw brief is not a query."""
 
+        shared = self._shared_traits()
         if self.plan.get("from_model"):
             for line in self.lines:
                 raw_musts = list(line.musts)
@@ -4276,6 +4376,9 @@ class Session:
                 for trait in parse_traits(self._line_text(line)):
                     plain = _plain_trait(trait)
                     if plain and plain not in line.musts:
+                        line.musts.append(plain)
+                for plain in shared:
+                    if plain not in line.musts and not any(split_constraint(m)[0].lower() == split_constraint(plain)[0].lower() for m in line.musts):
                         line.musts.append(plain)
                 line.hard_musts = list(line.musts)
             for line in self.lines:
@@ -4301,6 +4404,9 @@ class Session:
             for trait in parse_traits(blob):
                 if usable_must(trait) and trait not in line.musts:
                     line.musts.append(trait)
+            for plain in shared:
+                if plain not in line.musts and not any(split_constraint(m)[0].lower() == split_constraint(plain)[0].lower() for m in line.musts):
+                    line.musts.append(plain)
             if len(self.lines) == 1:
                 for attr in self.attributes:
                     text = str(attr).strip()
