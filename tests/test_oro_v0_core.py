@@ -771,7 +771,7 @@ def test_every_model_client_has_a_lane_that_runs():
     assert agent._ROLE_BUDGET["final"] <= 2
 
 
-def test_a_close_match_is_taken_when_time_is_short():
+def test_a_loose_match_is_not_taken_even_when_time_is_short():
     session = _session("network card for my router")
     line = _line("mobile network card")
     prod = _product("p-aaaaaaaaaaaa", price=10, title="card for wifi")
@@ -785,8 +785,7 @@ def test_a_close_match_is_taken_when_time_is_short():
     assert session._qualifies(prod, line) is False
     session.order_by = time.monotonic() - 1
     assert session._time_low()
-    assert session._qualifies(prod, line) is True
-    assert session._choose(line) is not None
+    assert session._qualifies(prod, line) is False
 
 
 def test_a_cart_row_never_sets_a_price():
