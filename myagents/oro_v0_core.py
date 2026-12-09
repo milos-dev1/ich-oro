@@ -1838,6 +1838,28 @@ def _disclaimed(spoken: list[str], start: int, stop: int) -> bool:
     return bool(_DISCLAIM.search(" ".join(spoken[max(0, start - 4) : stop + 3])))
 
 
+def _key_windows(spoken: list[str], words: list[str]) -> list[tuple[int, int]]:
+    """Start and width of each place the request says a field name, allowing a few words in between."""
+
+    span = len(words)
+    exact = [(i, span) for i in range(len(spoken) - span + 1) if spoken[i : i + span] == words]
+    if exact or span < 2:
+        return exact
+    need = span if span <= 2 else span - 1
+    found: list[tuple[int, int]] = []
+    last = -10
+    for i, word in enumerate(spoken):
+        if word not in words or i - last < span + 4:
+            continue
+        window = spoken[i : i + span + 4]
+        present = {w for w in words if w in window}
+        if len(present) >= need and len(present) >= 2:
+            end = max(j for j, w in enumerate(window) if w in words)
+            found.append((i, end + 1))
+            last = i
+    return found
+
+
 def field_clash(prod: "Product", request: str) -> bool:
     """True when the request names a listing field and the listing holds another value for it."""
 
@@ -1854,10 +1876,11 @@ def field_clash(prod: "Product", request: str) -> bool:
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
         if not words or (len(words) == 1 and (len(words[0]) < 4 or words[0] in _NOISE)):
             continue
-        span = len(words)
-        at = [i for i in range(len(spoken) - span + 1) if spoken[i : i + span] == words]
+        spans = _key_windows(spoken, words)
+        at = [i for i, _ in spans]
         if not at:
             continue
+        span = max(width for _, width in spans) if spans else len(words)
         value = [word.lower() for word in _WORD.findall(raw)]
         if not value or raw.strip().lower() in _FLAG_VALUES:
             continue
@@ -4712,9 +4735,16 @@ class Session:
             return
         if line.open_at < len(line.opens) or line.extra_opens >= 5 or self.max_steps - self.step <= 10:
             return
-        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+        stated = bool(line.hard_musts or line.musts or line.hints)
+        if not stated:
             return
         queued = {pid for _, pid in line.opens}
+        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+            pick = self._choose(line)
+            if pick is not None and not pick.opened and pick.id not in queued:
+                line.opens.append((self.inspect[0].name, pick.id))
+                line.extra_opens += 1
+            return
         for prod in self._ranked(line):
             if prod.opened or prod.id in queued:
                 continue
@@ -4853,6 +4883,26 @@ class Session:
         parts = list(prod.shorts.values()) + list(prod.nested.values()) + list(prod.texts)
         return " ".join(parts)
 
+    def _other_kind(self, prod: Product, line: Line) -> bool:
+        """The listing's own short fields name another wish of the request and nothing of this one."""
+
+        if len(self.lines) < 2:
+            return False
+        ours = {w for w in content_words(line.label) + content_words(line.base_query or "") if len(w) >= 3}
+        ours -= _PROCESS_WORDS
+        if not ours:
+            return False
+        shown = tokens(" ".join(v for v in list(prod.shorts.values()) + list(prod.nested.values()) if isinstance(v, str) and len(v) <= 70))
+        if any(same_word(word, shown) for word in ours):
+            return False
+        theirs: set[str] = set()
+        for other in self.lines:
+            if other is not line:
+                theirs |= {w for w in content_words(other.label) if len(w) >= 3}
+        theirs -= ours
+        theirs -= _PROCESS_WORDS
+        return any(same_word(word, shown) for word in theirs)
+
     def _contradicts(self, prod: Product, line: Line) -> bool:
         blob = self._listing_text(prod).lower()
         reqs: list[str] = []
@@ -4923,6 +4973,8 @@ class Session:
             return False
         if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
             return False
+        if self._other_kind(prod, line):
+            return False
         stated = [
             word
             for word in item_words
@@ -4931,12 +4983,7 @@ class Session:
         if len(stated) >= 2:
             overlap = [word for word in stated if same_word(word, blob)]
             if len(overlap) < 2 and not _title_covered(prod, stated):
-                # Late in the episode a listing may skip the wording of attributes it never
-                # mentions, but it must still name the item in a short field.
-                late = self.endgame or self._time_low()
-                kind = same_word(core, tokens(" ".join(prod.shorts.values())))
-                if not (late and kind):
-                    return False
+                return False
         if self._contradicts(prod, line):
             return False
         if requirement_status(prod, line) == "no":
