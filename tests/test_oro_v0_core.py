@@ -771,7 +771,7 @@ def test_every_model_client_has_a_lane_that_runs():
     assert agent._ROLE_BUDGET["final"] <= 2
 
 
-def test_a_close_match_is_taken_when_time_is_short():
+def test_a_loose_match_is_not_taken_even_when_time_is_short():
     session = _session("network card for my router")
     line = _line("mobile network card")
     prod = _product("p-aaaaaaaaaaaa", price=10, title="card for wifi")
@@ -785,8 +785,7 @@ def test_a_close_match_is_taken_when_time_is_short():
     assert session._qualifies(prod, line) is False
     session.order_by = time.monotonic() - 1
     assert session._time_low()
-    assert session._qualifies(prod, line) is True
-    assert session._choose(line) is not None
+    assert session._qualifies(prod, line) is False
 
 
 def test_a_cart_row_never_sets_a_price():
@@ -1311,3 +1310,113 @@ def test_a_short_field_clash_needs_a_value_spoken_beside_the_field_name():
     assert agent.field_clash(held, "A ceramic mug, it is the size, please.") is False
     named = _product("p-bbbbbbbbbbbb", price=5, title="ceramic mug")
     assert agent.field_clash(named, "A mug, my title is Sam.") is False
+
+
+def _stocked_line(session: agent.Session, *prods: agent.Product, label: str = "mug") -> agent.Line:
+    line = _line(label)
+    for prod in prods:
+        prod.from_search = True
+    line.pool = {prod.id: prod for prod in prods}
+    line.base_query = label
+    line.paging_done = True
+    session.lines = [line]
+    return line
+
+
+def test_the_add_guard_drops_a_listing_that_went_bad_and_takes_the_next():
+    session = _session("a mug")
+    bad = _product("p-aaaaaaaaaaaa", price=500, title="mug")
+    good = _product("p-bbbbbbbbbbbb", price=900, title="mug")
+    line = _stocked_line(session, bad, good)
+    line.chosen = bad
+    bad.stock = False
+    intent = {"op": "add", "lines": [{"id": bad.id, "qty": 1}], "line": line}
+    assert session._guard_add(intent) is False
+    assert bad.id in line.blocked
+    assert line.chosen is good
+    again = {"op": "add", "lines": [{"id": good.id, "qty": 1}], "line": line}
+    assert session._guard_add(again) is True
+
+
+def test_a_sold_twin_of_the_same_title_is_sold_out_too():
+    session = _session("a mug")
+    flagged = _product("p-aaaaaaaaaaaa", price=500, title="Blue Mug")
+    twin = _product("p-bbbbbbbbbbbb", price=500, title="Blue Mug")
+    for prod in (flagged, twin):
+        prod.title_key = agent.row_title_key({"item_headline": "Large Blue Ceramic Coffee Mug"})
+    flagged.has_flag = True
+    flagged.stock = False
+    twin.has_flag = False
+    session._twin_sweep(twin)
+    assert twin.stock is not False
+    session._twin_sweep(flagged)
+    assert twin.stock is False
+
+
+def test_a_ready_flag_set_false_is_an_availability_signal():
+    assert agent.record_says_unbuyable({"ready": False}) is True
+    assert agent.record_says_unbuyable({"ready": "no"}) is True
+    assert agent.record_says_unbuyable({"ready": True}) is False
+    assert agent.record_says_unbuyable({"color": "red"}) is False
+
+
+def test_a_seen_acceptable_listing_is_carted_instead_of_a_refusal():
+    session = _session("a mug")
+    good = _product("p-bbbbbbbbbbbb", price=900, title="mug")
+    line = _stocked_line(session, good)
+    line.chosen = None
+    assert session._acceptable_seen()
+    intent = session._rescue_intent()
+    assert intent is None or intent.get("op") != "decline"
+    assert line.chosen is good
+
+
+def test_nothing_acceptable_means_no_rescue():
+    session = _session("a mug")
+    gone = _product("p-aaaaaaaaaaaa", price=500, title="mug")
+    gone.stock = False
+    line = _stocked_line(session, gone)
+    line.chosen = None
+    assert session._rescue_intent() is None
+
+
+def test_the_model_call_ceiling_ends_optional_work():
+    session = _session("a mug")
+    line = _stocked_line(session, _product("p-aaaaaaaaaaaa", price=500, title="mug"))
+    session.calls = agent._CALL_CAP
+    assert session._capped()
+    assert session._complete("fill", [{"role": "user", "content": "x"}], None, None) is None
+    assert session.endgame is True
+    assert time.monotonic() >= session.order_by
+    assert line.paging_done is True
+    assert agent._CALL_CAP <= 36
+
+
+def test_a_plan_that_already_names_every_argument_skips_the_model_fill():
+    session = _session("a mug")
+    tool = agent.Tool("probe_cart", "", {"type": "object", "properties": {}})
+    assert session._plan_covers(tool, {"op": "view", "tool": tool.name}) is True
+    assert session._plan_covers(tool, {"op": "search", "tool": tool.name}) is False
+
+
+def test_a_comma_list_holding_the_stated_value_is_not_a_clash():
+    prod = agent.Product("p-aaaaaaaaaaaa")
+    prod.nested = {"light_effects": "energy-saving, waterproof, low heat generating"}
+    assert agent.field_clash(prod, "I want lights with energy saving light effects") is False
+    other = agent.Product("p-bbbbbbbbbbbb")
+    other.nested = {"light_effects": "colour-changing"}
+    assert agent.field_clash(other, "I want lights with energy saving light effects") is True
+
+
+def test_a_plain_refusal_request_is_not_met_by_a_listing_shown_only_for_a_loose_trait():
+    session = _session("Nothing found? Just say so, and don't offer a substitute. Fairy lights, energy saving light effects.")
+    assert session.strict is True
+    prod = _product("p-aaaaaaaaaaaa", price=50, title="fairy lights")
+    prod.opened = True
+    prod.nested = {"light_effects": "energy saving"}
+    line = _stocked_line(session, prod, label="fairy lights")
+    line.hints = ["energy saving light effects"]
+    assert session._strict_ok(prod, line) is False
+    line.hard_musts = ["light effects: energy saving"]
+    line.musts = list(line.hard_musts)
+    assert session._strict_ok(prod, line) is True

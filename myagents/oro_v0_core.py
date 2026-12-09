@@ -62,6 +62,8 @@ _LANE_ORDER = {
     "fill": ("light",),
     "repair": ("light",),
 }
+_CALL_CAP = 36
+_DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
 _ROLE_BUDGET = {
     "extract": 2,
     "brief": 1,
@@ -325,6 +327,9 @@ class Product:
         self.anchor = False
         self.judged = False
         self.confirmed = False
+        self.has_flag = False
+        self.title_key = ""
+        self.claim_cache: dict[Any, list[tuple[str, str]]] = {}
 
 
 class Line:
@@ -1696,11 +1701,14 @@ def record_says_unbuyable(node: Any, depth: int = 0) -> bool:
             if record_says_unbuyable(value, depth + 1):
                 return True
             continue
-        if not isinstance(key, str) or not re.search(
-            r"stock|avail|on_?hand|orderable|purchasable|sellable|inventory",
-            key,
-            re.I,
-        ):
+        if not isinstance(key, str):
+            continue
+        if not re.search(r"stock|avail|on_?hand|orderable|purchasable|sellable|inventory", key, re.I):
+            bits = set(re.sub(r"([a-z])([A-Z])", r"\1 \2", key).replace("_", " ").lower().split())
+            if bits & _FLAG_NAMES and (
+                value is False or (isinstance(value, str) and value.strip().lower() in {"false", "no", "n"})
+            ):
+                return True
             continue
         if value is False:
             return True
@@ -1709,6 +1717,42 @@ def record_says_unbuyable(node: Any, depth: int = 0) -> bool:
         if isinstance(value, str) and value.strip().lower() in {"false", "no", "0", "none", "n"}:
             return True
     return False
+
+
+def row_has_flag(node: Any, depth: int = 0) -> bool:
+    """True when a record carries a field of its own that says whether it can be bought."""
+
+    if depth > 3 or not isinstance(node, dict):
+        return False
+    for key, value in node.items():
+        if isinstance(value, dict):
+            if row_has_flag(value, depth + 1):
+                return True
+            continue
+        if not isinstance(key, str) or isinstance(value, list):
+            continue
+        if isinstance(value, str) and value.strip().lower() not in {"true", "false", "yes", "no"}:
+            continue
+        bits = set(re.sub(r"([a-z])([A-Z])", r"\1 \2", key).replace("_", " ").lower().split())
+        if re.search(r"stock|avail|on_?hand|orderable|purchasable|sellable|inventory", key, re.I) or bits & _FLAG_NAMES:
+            return True
+    return False
+
+
+def row_title_key(row: dict[str, Any]) -> str:
+    """The listing's own title, squashed, so a twin with the same title can be found."""
+
+    best = ""
+    for key, value in row.items():
+        if not isinstance(key, str) or not isinstance(value, str) or len(value) < 14 or len(value) > 200:
+            continue
+        low = key.lower()
+        if "seller" in low or "desc" in low or not re.search(r"head|title|name|line|label", low):
+            continue
+        if len(value) > len(best):
+            best = value
+    squashed = _squash(best)
+    return squashed if len(squashed) >= 12 else ""
 
 
 def looks_unbuyable(text: str) -> bool:
@@ -1838,6 +1882,28 @@ def _disclaimed(spoken: list[str], start: int, stop: int) -> bool:
     return bool(_DISCLAIM.search(" ".join(spoken[max(0, start - 4) : stop + 3])))
 
 
+def _key_windows(spoken: list[str], words: list[str]) -> list[tuple[int, int]]:
+    """Start and width of each place the request says a field name, allowing a few words in between."""
+
+    span = len(words)
+    exact = [(i, span) for i in range(len(spoken) - span + 1) if spoken[i : i + span] == words]
+    if exact or span < 2:
+        return exact
+    need = span if span <= 2 else span - 1
+    found: list[tuple[int, int]] = []
+    last = -10
+    for i, word in enumerate(spoken):
+        if word not in words or i - last < span + 4:
+            continue
+        window = spoken[i : i + span + 4]
+        present = {w for w in words if w in window}
+        if len(present) >= need and len(present) >= 2:
+            end = max(j for j, w in enumerate(window) if w in words)
+            found.append((i, end + 1))
+            last = i
+    return found
+
+
 def field_clash(prod: "Product", request: str) -> bool:
     """True when the request names a listing field and the listing holds another value for it."""
 
@@ -1854,10 +1920,11 @@ def field_clash(prod: "Product", request: str) -> bool:
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
         if not words or (len(words) == 1 and (len(words[0]) < 4 or words[0] in _NOISE)):
             continue
-        span = len(words)
-        at = [i for i in range(len(spoken) - span + 1) if spoken[i : i + span] == words]
+        spans = _key_windows(spoken, words)
+        at = [i for i, _ in spans]
         if not at:
             continue
+        span = max(width for _, width in spans) if spans else len(words)
         value = [word.lower() for word in _WORD.findall(raw)]
         if not value or raw.strip().lower() in _FLAG_VALUES:
             continue
@@ -1878,6 +1945,13 @@ def field_clash(prod: "Product", request: str) -> bool:
             continue
         if not nested and not any(_names_a_value(spoken, i, span) for i in at):
             continue
+        if re.search(r"[,;/]", raw):
+            items = [part for part in re.split(r"[,;/]", raw) if part.strip()]
+            if any(
+                all(same_word(w.lower(), heard) for w in _WORD.findall(part) if w.lower() not in _FUNCTION_WORDS)
+                for part in items
+            ):
+                continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
             return True
     return False
@@ -1888,6 +1962,103 @@ def _names_a_value(spoken: list[str], start: int, span: int) -> bool:
 
     near = spoken[max(0, start - 2) : start] + spoken[start + span : start + span + 2]
     return any(word not in _NOISE and word not in _POLITE and word not in _CHATTER and len(word) > 1 for word in near)
+
+
+_GENERIC_KEY = frozenset("type kind model name value style option options info class level".split())
+_SUBSTITUTE_RE = re.compile(
+    r"\b(?:not|never|no|without|don'?t|dont|nor)\b[^.!?\n]{0,40}?\b(?:substitut|alternativ|replacement|suggest|propos|offer|instead|stand-?in)\w*"
+)
+_NOTHING_RE = re.compile(r"\b(?:nothing|none|no\s+(?:match|listing|result)\w*)\b")
+_REPORT_RE = re.compile(r"\b(?:say|tell|state|report|inform|plainly)\b|let\s+me\s+know")
+_FLAG_NAMES = frozenset("ready buyable live enabled purchasable active".split())
+
+
+def strict_request(text: str) -> bool:
+    """True when the request asks for a plain refusal, never a stand-in, if nothing fits."""
+
+    for sentence in _sentence_parts(text):
+        low = " ".join(sentence.lower().split())
+        if _SUBSTITUTE_RE.search(low):
+            return True
+        if _NOTHING_RE.search(low) and _REPORT_RE.search(low):
+            return True
+    return False
+
+
+def field_pairs(prod: "Product") -> list[tuple[str, str]]:
+    """Short named values of a listing, long free text left out."""
+
+    found: list[tuple[str, str]] = []
+    for source in (prod.nested, prod.shorts):
+        for key, raw in source.items():
+            if not isinstance(raw, str) or not raw.strip() or _nullish(raw) or len(raw) > 160:
+                continue
+            if _ID_FIND.search(raw):
+                continue
+            found.append((str(key), raw))
+    return found
+
+
+def _squash(text: str) -> str:
+    return re.sub(r"[^a-z0-9]+", "", str(text).lower())
+
+
+def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
+    """yes, no, or unsure for one stated trait, read from the named fields of the listing.
+
+    A field whose name is said in the trait decides it. Without such a field the
+    short values of the listing must hold every other word."""
+
+    has_prop = ":" in claim
+    prop, value = split_constraint(claim)
+    say = [w for w in content_words(f"{prop} {value}" if has_prop else claim) if w not in _PROCESS_WORDS]
+    if not say:
+        return "yes"
+    sayset = set(say)
+    either = bool(re.search(r"\bor\b", claim, re.I))
+    named = False
+    pairs = field_pairs(prod)
+    for key, raw in pairs:
+        key_words = [
+            w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun
+        ]
+        if not key_words or not all(same_word(w, sayset) for w in key_words):
+            continue
+        rest = [w for w in say if not same_word(w, set(key_words)) and w not in noun and w not in _GENERIC_KEY]
+        if not rest:
+            continue
+        named = True
+        have = tokens(raw)
+        flat = _squash(raw)
+        hits = [same_word(w, have) or _squash(w) in flat for w in rest]
+        if (any(hits) if either else all(hits)):
+            return "yes"
+    if named:
+        return "no"
+    blob: set[str] = set()
+    flat = ""
+    for _key, raw in pairs:
+        blob |= tokens(raw)
+        flat += _squash(raw) + " "
+    need = [w for w in say if w not in noun and w not in _GENERIC_KEY]
+    if need:
+        hits = [same_word(w, blob) or _squash(w) in flat for w in need]
+        if (any(hits) if either else all(hits)):
+            return "yes"
+    return "unsure"
+
+
+def claim_named(prod: "Product", claim: str, noun: set[str]) -> bool:
+    """True when some named field of the listing is the one the trait speaks about."""
+
+    sayset = {w for w in content_words(claim.replace(":", " ")) if w not in _PROCESS_WORDS}
+    for key, _raw in field_pairs(prod):
+        key_words = [
+            w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun
+        ]
+        if key_words and all(same_word(w, sayset) for w in key_words):
+            return True
+    return False
 
 
 def listing_fields(prod: "Product") -> list[tuple[str, str]]:
@@ -3202,6 +3373,11 @@ class Session:
         self.switch_miss: set[str] = set()
         self.terminal_sent = False
         self.terminal_tried: set[str] = set()
+        self.title_index: dict[str, list[Product]] = {}
+        self.sold_titles: set[str] = set()
+        self.strict = strict_request(self.query)
+        self.calls = 0
+        self.rescues = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -3535,10 +3711,34 @@ class Session:
                         if line.chosen is None and line.pool:
                             line.chosen = self._choose(line)
 
-    def _complete(self, role: str, messages: list[dict[str, Any]], tools: list[Tool] | None, force: str | None) -> Any:
+    def _capped(self) -> bool:
+        return self.calls >= _CALL_CAP
+
+    def _enter_cap(self) -> None:
+        """At the model-call ceiling the episode only finishes: no more asking or extra reads."""
+
+        self.endgame = True
+        self.order_by = min(self.order_by, time.monotonic())
+        for line in self.lines:
+            line.paging_done = True
+            line.rescan = False
+
+    def _complete(
+        self,
+        role: str,
+        messages: list[dict[str, Any]],
+        tools: list[Tool] | None,
+        force: str | None,
+        lanes: tuple[str, ...] | None = None,
+    ) -> Any:
+        if self._capped():
+            self._enter_cap()
+            return None
         if not self.budget.allow(role) or time.monotonic() >= self.hard_stop:
             return None
-        lanes = _LANE_ORDER.get(role, ("light",))
+        lanes = lanes or _LANE_ORDER.get(role, ("light",))
+        if role == "judge" and not self.budget.used.get("judge"):
+            lanes = ("heavy", "light")
         closing = role in ("final", "repair")
         for lane in lanes:
             client = CLIENTS[lane]
@@ -3557,6 +3757,7 @@ class Session:
                     body["tool_choice"] = "auto"
             data = client.post("/inference/chat/completions", json_data=body)
             self.budget.hit(role)
+            self.calls += 1
             if data:
                 return data
             time.sleep(random.random() * 0.05)
@@ -4134,7 +4335,7 @@ class Session:
                         continue
                     if not self._final_pass(line):
                         line.blocked.add(line.chosen.id)
-                        line.chosen = None
+                        line.chosen = self._choose(line)
                         break
                     return {
                         "op": "add",
@@ -4178,7 +4379,28 @@ class Session:
         question = self._stop_question()
         if question is not None:
             return question
+        rescued = self._rescue_intent()
+        if rescued is not None:
+            return rescued
         return self._decline_intent()
+
+    def _rescue_intent(self) -> dict[str, Any] | None:
+        """Before any refusal, an acceptable listing that was seen is carted instead."""
+
+        if self.rescues >= 6 or self._budget_impossible() or not self._acceptable_seen():
+            return None
+        changed = False
+        for line in self.lines:
+            if line.held:
+                continue
+            if line.chosen is None or line.chosen.id in line.blocked:
+                line.chosen = self._choose(line)
+                changed = line.chosen is not None or changed
+        if not changed and not any(line.chosen and not line.held for line in self.lines):
+            return None
+        self.rescues += 1
+        self.pending_check = None
+        return self._close_intent()
 
     def _final_judge(self, line: Line, prod: Product) -> bool | None:
         requirements: list[str] = []
@@ -4461,6 +4683,8 @@ class Session:
             return False
         if requirement_status(prod, line) == "no":
             return False
+        if not self._strict_ok(prod, line):
+            return False
         return self._qualifies(prod, line)
 
     def _remove_repair(self) -> dict[str, Any] | None:
@@ -4710,11 +4934,30 @@ class Session:
 
         if not self.inspect or self.endgame or self._time_low() or not line.opens_ready:
             return
-        if line.open_at < len(line.opens) or line.extra_opens >= 5 or self.max_steps - self.step <= 10:
+        room = 9 if self.strict else 5
+        if line.open_at < len(line.opens) or line.extra_opens >= room or self.max_steps - self.step <= 10:
             return
-        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+        stated = bool(line.hard_musts or line.musts or line.hints)
+        if not stated:
             return
         queued = {pid for _, pid in line.opens}
+        if self.strict:
+            ranked = self._ranked(line)
+            if any(self._strict_ok(prod, line) for prod in ranked):
+                return
+            for prod in ranked:
+                if prod.opened or prod.id in queued:
+                    continue
+                line.opens.append((self.inspect[0].name, prod.id))
+                line.extra_opens += 1
+                return
+            return
+        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+            pick = self._choose(line)
+            if pick is not None and not pick.opened and pick.id not in queued:
+                line.opens.append((self.inspect[0].name, pick.id))
+                line.extra_opens += 1
+            return
         for prod in self._ranked(line):
             if prod.opened or prod.id in queued:
                 continue
@@ -4853,6 +5096,90 @@ class Session:
         parts = list(prod.shorts.values()) + list(prod.nested.values()) + list(prod.texts)
         return " ".join(parts)
 
+    def _other_kind(self, prod: Product, line: Line) -> bool:
+        """The listing's own short fields name another wish of the request and nothing of this one."""
+
+        if len(self.lines) < 2:
+            return False
+        ours = {w for w in content_words(line.label) + content_words(line.base_query or "") if len(w) >= 3}
+        ours -= _PROCESS_WORDS
+        if not ours:
+            return False
+        shown = tokens(" ".join(v for v in list(prod.shorts.values()) + list(prod.nested.values()) if isinstance(v, str) and len(v) <= 70))
+        if any(same_word(word, shown) for word in ours):
+            return False
+        theirs: set[str] = set()
+        for other in self.lines:
+            if other is not line:
+                theirs |= {w for w in content_words(other.label) if len(w) >= 3}
+        theirs -= ours
+        theirs -= _PROCESS_WORDS
+        return any(same_word(word, shown) for word in theirs)
+
+    def _claims(self, line: Line) -> list[str]:
+        found: list[str] = []
+        for text in list(line.hard_musts) + list(line.musts) + list(line.hints):
+            if not isinstance(text, str) or not text.strip() or text in found or bound_kind(text):
+                continue
+            found.append(text)
+        return found
+
+    def _noun_set(self, line: Line) -> set[str]:
+        bits = content_words(line.label) + content_words(line.base_query or "")
+        return {w for w in bits if w not in _PROCESS_WORDS}
+
+    def _claim_states(self, prod: Product, line: Line) -> list[tuple[str, str]]:
+        claims = self._claims(line)
+        signature = (id(line), len(prod.nested), len(prod.shorts), len(prod.texts), tuple(claims))
+        cached = prod.claim_cache.get(signature)
+        if cached is None:
+            noun = self._noun_set(line)
+            cached = [(claim, claim_state(prod, claim, noun)) for claim in claims]
+            prod.claim_cache = {signature: cached}
+        return cached
+
+    def _claim_clash(self, prod: Product, line: Line) -> bool:
+        return any(state == "no" for _claim, state in self._claim_states(prod, line))
+
+    def _slot_known(self, line: Line, claim: str) -> bool:
+        noun = self._noun_set(line)
+        return any(claim_named(prod, claim, noun) for prod in line.pool.values() if prod.nested)
+
+    def _strict_ok(self, prod: Product, line: Line) -> bool:
+        """With a plain-refusal request, every stated trait must be shown by the listing's own fields."""
+
+        if not self.strict:
+            return True
+        states = self._claim_states(prod, line)
+        if not states:
+            return True
+        if any(state == "no" for _claim, state in states):
+            return False
+        if self.inspect and not prod.opened and not prod.nested:
+            return False
+        if not line.hard_musts and not line.musts:
+            return False
+        looked = sum(1 for item in line.pool.values() if item.nested)
+        for claim, state in states:
+            if state == "yes":
+                continue
+            if claim in line.hard_musts or claim in line.musts:
+                return False
+            if self._slot_known(line, claim) or (looked < 3 and self.inspect):
+                return False
+        return True
+
+    def _cleared(self, prod: Product, line: Line) -> bool:
+        """The last look before a listing goes into the cart."""
+
+        if prod.stock is False or prod.id in line.blocked:
+            return False
+        if self._reread_blocks(prod, line):
+            return False
+        if not self._can_take(prod, line):
+            return False
+        return not self._contradicts(prod, line)
+
     def _contradicts(self, prod: Product, line: Line) -> bool:
         blob = self._listing_text(prod).lower()
         reqs: list[str] = []
@@ -4862,6 +5189,8 @@ class Session:
             if re.search(rf"\b(?:no|not|without|never)\s+{re.escape(word)}\b", blob):
                 return True
         if field_clash(prod, self.query):
+            return True
+        if self._claim_clash(prod, line):
             return True
         return self._slot_clash(prod, line)
 
@@ -4888,6 +5217,9 @@ class Session:
         """The listing and seller notes, read once more before the cart: sold out, or a price over the cap."""
 
         if notes_say_sold_out(prod):
+            prod.stock = False
+            return True
+        if prod.title_key and prod.title_key in self.sold_titles and not prod.has_flag:
             prod.stock = False
             return True
         if not self.plan["budget"]:
@@ -4923,6 +5255,8 @@ class Session:
             return False
         if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
             return False
+        if self._other_kind(prod, line):
+            return False
         stated = [
             word
             for word in item_words
@@ -4931,12 +5265,7 @@ class Session:
         if len(stated) >= 2:
             overlap = [word for word in stated if same_word(word, blob)]
             if len(overlap) < 2 and not _title_covered(prod, stated):
-                # Late in the episode a listing may skip the wording of attributes it never
-                # mentions, but it must still name the item in a short field.
-                late = self.endgame or self._time_low()
-                kind = same_word(core, tokens(" ".join(prod.shorts.values())))
-                if not (late and kind):
-                    return False
+                return False
         if self._contradicts(prod, line):
             return False
         if requirement_status(prod, line) == "no":
@@ -4969,6 +5298,8 @@ class Session:
                 continue
             if field_clash(prod, self.query):
                 # A field the shopper named holds another value in this listing.
+                continue
+            if not self._strict_ok(prod, line):
                 continue
             return prod
         return None
@@ -5197,6 +5528,9 @@ class Session:
             return False
         if intent.get("op") == "buy" and not self._cart_has_items():
             return False
+        if intent.get("op") == "add" and not self._guard_add(intent):
+            intent["guarded"] = True
+            return False
         if self.step >= self.max_steps and not (force and self.step == self.max_steps):
             return False
         if self.step > self.max_steps:
@@ -5219,7 +5553,9 @@ class Session:
         if force:
             model_args, proposed = {}, None
         else:
-            model_args, proposed = self._fill(tool, intent)
+            model_args, proposed = {}, None
+            if not self._plan_covers(tool, intent):
+                model_args, proposed = self._fill(tool, intent)
         resolved = outbound_call(proposed, model_args, self.tools, self.seen, intent)
         if resolved is None and not force and intent.get("op") != "add":
             repaired = self._repair(tool, model_args, intent)
@@ -5299,6 +5635,21 @@ class Session:
         owner.query = sent
         if sent not in owner.queries:
             owner.queries.append(sent)
+
+    def _plan_covers(self, tool: Tool, intent: dict[str, Any]) -> bool:
+        """True when the plan alone already yields a valid call, so no model fill is needed."""
+
+        if self._capped():
+            self._enter_cap()
+            return True
+        if intent.get("op") not in _DETERMINISTIC_OPS:
+            return False
+        own = structural_args(tool, intent, self.seen)
+        if intent.get("op") == "add":
+            return bool(own) and mentions_id(own, self.seen) and prepare_call(tool, own, intent, self.seen) is not None
+        if not own and tool.params and any(param.required for param in tool.params.values()):
+            return False
+        return prepare_call(tool, own, intent, self.seen) is not None
 
     def _fill(self, tool: Tool, intent: dict[str, Any]) -> tuple[dict[str, Any], str | None]:
         payload = {
@@ -6149,6 +6500,11 @@ class Session:
             existing.stock = False
         elif existing.stock is None:
             existing.stock = True
+        if row_has_flag(row):
+            existing.has_flag = True
+        key = row_title_key(row)
+        if key:
+            existing.title_key = key
         for key, value in row.items():
             if isinstance(value, str) and not _ID_EXACT.fullmatch(value):
                 existing.texts.append(value)
@@ -6165,9 +6521,45 @@ class Session:
                         existing.numbers[str(inner_key)] = float(inner)
                         if existing.price is None and tokens(str(inner_key)) & _PRICE_WORDS:
                             existing.price = float(inner)
+        self._twin_sweep(existing)
         return existing
 
+    def _twin_sweep(self, prod: Product) -> None:
+        """A listing with no availability field of its own shares the verdict of a sold-out twin of the same title."""
+
+        key = prod.title_key
+        if not key:
+            return
+        bucket = self.title_index.setdefault(key, [])
+        if all(item.id != prod.id for item in bucket):
+            bucket.append(prod)
+        if prod.stock is False and prod.has_flag:
+            self.sold_titles.add(key)
+        if key in self.sold_titles:
+            for item in bucket:
+                if not item.has_flag and item.stock is not False:
+                    item.stock = False
+
+    def _guard_add(self, intent: dict[str, Any]) -> bool:
+        """Every listing about to enter the cart is judged once more. A failure drops it and picks again."""
+
+        ids = {row.get("id") for row in intent.get("lines") or [] if isinstance(row, dict)}
+        clean = True
+        for line in self.lines:
+            prod = line.chosen
+            if prod is None or prod.id not in ids:
+                continue
+            if self._cleared(prod, line):
+                continue
+            clean = False
+            line.blocked.add(prod.id)
+            prod.confirmed = False
+            line.chosen = self._choose(line)
+        return clean
+
     def _skip(self, intent: dict[str, Any]) -> None:
+        if intent.get("guarded"):
+            return
         op = intent.get("op")
         line = intent.get("line") if isinstance(intent.get("line"), Line) else None
         if op == "search" and line is not None:
