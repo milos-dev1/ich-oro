@@ -2660,7 +2660,7 @@ def _counted_phrase(head: str) -> str:
 
 
 def list_items(text: str) -> list[tuple[str, int]]:
-    """Counted product phrases such as '2 dust plugs with a lightning plug type'."""
+    """Counted product phrases like '3 x widget with a blue finish'."""
 
     found: list[tuple[str, int]] = []
     raw = str(text or "")
@@ -4341,7 +4341,7 @@ class Session:
         return ". ".join(picked)
 
     def _shared_traits(self) -> list[str]:
-        """A brand named for the whole order, in a sentence that names no single item."""
+        """A brand that applies across every line, in a sentence that names no single item."""
 
         if len(self.lines) < 2:
             return []
