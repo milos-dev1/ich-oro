@@ -56,7 +56,7 @@ _LANE_ORDER = {
     "extract": ("light", "heavy", "spare"),
     "brief": ("heavy", "light", "spare"),
     "roles": ("heavy", "light", "spare"),
-    "judge": ("heavy", "light"),
+    "judge": ("light",),
     "final": ("spare",),
     "switch": ("light",),
     "fill": ("light",),
@@ -3737,6 +3737,8 @@ class Session:
         if not self.budget.allow(role) or time.monotonic() >= self.hard_stop:
             return None
         lanes = lanes or _LANE_ORDER.get(role, ("light",))
+        if role == "judge" and not self.budget.used.get("judge"):
+            lanes = ("heavy", "light")
         closing = role in ("final", "repair")
         for lane in lanes:
             client = CLIENTS[lane]
