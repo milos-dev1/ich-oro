@@ -6319,13 +6319,23 @@ class Session:
                 query = " ".join(words + [noun])
                 if query not in line.phrasing_tried:
                     return query
+        base = (line.base_query or line.label or "").strip()
+        if noun and base and len(base.split()) <= 4:
+            for phrase in spoken:
+                words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS and w not in _GENERIC_KEY]
+                if vocab:
+                    words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w)]
+                for word in words[:2]:
+                    query = f"{base} {word}"
+                    if query not in line.phrasing_tried and word not in tokens(base):
+                        return query
         return ""
 
     def _hint_gap(self, line: Line) -> bool:
         """True while no listing shows what the shopper asked for and a wording using it is untried."""
 
         query = self._hint_query(line)
-        if not query or not line.pool or line.hint_tries >= 2:
+        if not query or not line.pool or line.hint_tries >= 3:
             return False
         return not any(
             prod.stock is not False
