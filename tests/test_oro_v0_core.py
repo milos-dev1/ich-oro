@@ -94,12 +94,13 @@ def test_queries_keep_the_product_noun_and_lead_with_the_specific_wording():
     options = agent.query_options("ceramic mug", ["blue"])
     assert options[0].split()[0] == "blue"
     assert options[0].endswith("mug") or "mug" in options[0].split()
-    assert all("mug" in option.split() for option in options)
+    assert all("mug" in option.split() for option in options[:3])
     nxt = agent.follow_up_query("ceramic mug", [options[0]], ["blue"])
     assert nxt is not None
     assert "mug" in nxt.split()
     assert nxt != options[0]
-    assert agent.follow_up_query("mug", ["mug"], []) is None
+    assert agent.follow_up_query("mug", ["mug"], []) == "kitchenware"
+    assert agent.follow_up_query("gizmo", ["gizmo"], []) is None
     assert agent.keep_paging(False, "tok")
     assert agent.keep_paging(True, "tok") is False
     assert agent.keep_paging(False, "") is False
@@ -606,7 +607,7 @@ def test_retries_stay_on_the_product_noun():
     options = agent.query_options("large ceramic travel mug", ["blue"], "cup")
     assert options[0].split()[0] == "blue"
     assert "mug" in options
-    assert options[-1] == "cup"
+    assert options.index("cup") > options.index("mug")
     bare = agent.query_options("large ceramic travel mug", ["blue"])
     assert "mug" in bare
     assert all(agent.phrase_anchored(option, "travel mug", "cup") for option in options)
@@ -1491,3 +1492,213 @@ def test_choice_traits_and_condition_bucket():
     assert agent.claim_state(prod, "refurbished", set()) == "no"
     prod.nested = {"colour": "matte black"}
     assert agent.claim_state(prod, "chrome finish", set()) == "no"
+
+
+def test_product_phrase_rejects_slot_names_and_function_words():
+    request = "so I got half a mind to buy a power supply, input voltage 12V, for a formal occasion"
+    for bad in (
+        "input voltage",
+        "material",
+        "formal occasion",
+        "evening",
+        "sets range",
+        "toe style",
+        "range",
+        "screen",
+        "answer plainly",
+        "actually",
+        "half",
+        "like",
+        "up",
+        "colour",
+        "the",
+        "",
+    ):
+        assert agent.product_phrase(bad, request) == "", bad
+    assert agent.product_phrase("power supply", request) == "power supply"
+    assert agent.product_phrase("input voltage power supply", request) == "power supply"
+    assert agent.product_phrase("a nice power supply for the evening", request) == "power supply"
+    assert agent.product_phrase("laptop", "I need a laptop") == "laptop"
+    assert agent.product_phrase("espresso grinder", "I need a laptop") == ""
+    long_text = "linen cotton wool silk velvet napkin"
+    assert agent.product_phrase(long_text, long_text) == "wool silk velvet napkin"
+
+
+def test_extract_reply_needs_a_valid_product():
+    request = "I need a black evening dress for a formal occasion"
+    good = json.dumps({"product": "black evening dress", "key_attrs": ["black"]})
+    bad = json.dumps({"product": "formal occasion", "key_attrs": ["formal"]})
+    alias = json.dumps({"item": "evening dress", "attributes": []})
+    assert agent.extract_reply_usable(good, request)
+    assert agent.extract_reply_usable(alias, request)
+    assert not agent.extract_reply_usable(bad, request)
+    parsed = agent.parse_extract(json.loads(bad), request)
+    assert parsed["product"] == "black evening dress"
+    assert parsed["from_model"] is False
+    ok = agent.parse_extract(json.loads(good), request)
+    assert ok["product"] == "black evening dress" and ok["from_model"] is True
+    assert ok["key_attrs"] == ["black"] or ok["key_attrs"] == []
+    names = agent.parse_extract({"product": "dress", "key_attrs": ["color", "size", "silk"]}, "a silk dress")
+    assert names["key_attrs"] == ["silk"]
+
+
+def test_query_ladder_order():
+    ladder = agent.build_queries("evening dress", ["silk", "navy"], "gown")
+    assert ladder == ["silk evening dress", "evening dress", "dress", "gown", "clothing"]
+    plain = agent.build_queries("evening dress", [])
+    assert plain == ["evening dress", "dress", "clothing"]
+    single = agent.build_queries("blazer", ["wool"])
+    assert single == ["wool blazer", "blazer", "clothing"]
+    assert agent.build_queries("input voltage", []) == []
+    assert agent.build_queries("formal occasion", ["black"]) == []
+    for text in ladder + plain + single:
+        assert agent.query_ok(text)
+    assert not agent.query_ok("toe style")
+    assert not agent.query_ok("evening")
+    assert agent.follow_up_query("evening dress", ["evening dress"], [], None) == "dress"
+    assert agent.follow_up_query("evening dress", ["evening dress", "dress"], [], None) == "clothing"
+    assert agent.follow_up_query("evening dress", ["evening dress", "dress", "clothing"], [], None) is None
+    assert agent._broader_phrase("black evening dress") == "dress"
+    assert agent._broader_phrase("dress") == "clothing"
+    assert agent.phrase_anchored("clothing", "evening dress", None)
+    assert not agent.phrase_anchored("furniture", "evening dress", None)
+    given = agent.build_queries("evening dress", [], None, "apparel")
+    assert given[-1] == "apparel"
+
+
+def test_question_names_the_product_and_skips_an_invalid_slot():
+    session = _session("I need a ceramic mug")
+    line = _line("ceramic mug")
+    blue = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="ceramic mug")
+    red = _product("p-bbbbbbbbbbbb", price=12, hue="red", title="ceramic mug")
+    for prod in (blue, red):
+        prod.from_search = True
+    line.pool = {blue.id: blue, red.id: red}
+    line.paging_done = True
+    session.lines = [line]
+    session.plan["pick"] = "any"
+    session.plan["budget"] = None
+    question = session._question(line)
+    assert question == "For the ceramic mug, would you prefer blue or red?"
+    junk = _line("formal occasion")
+    junk.pool = dict(line.pool)
+    junk.paging_done = True
+    assert session._question(junk) is None
+    session.ask_tool = object()  # type: ignore[assignment]
+    session.order_by = time.monotonic() + 500
+    assert session._should_ask(junk) is False
+
+
+def test_question_needs_two_acceptable_listings_that_differ():
+    session = _session("I need a ceramic mug")
+    session.plan["budget"] = {"amount": 1000, "scope": "total"}
+    line = _line("ceramic mug")
+    blue = _product("p-aaaaaaaaaaaa", price=900, hue="blue", title="ceramic mug")
+    dear = _product("p-bbbbbbbbbbbb", price=5000, hue="red", title="ceramic mug")
+    for prod in (blue, dear):
+        prod.from_search = True
+    line.pool = {blue.id: blue, dear.id: dear}
+    session.lines = [line]
+    assert session._option_values(line) == []
+    assert session._question(line) is None
+
+
+class _SlowClient:
+    timeout = 0.05
+    max_retries = 1
+
+    def __init__(self) -> None:
+        self.posts = 0
+
+    def post(self, path: str, json_data: dict | None = None, **_kw):
+        self.posts += 1
+        time.sleep(0.06)
+        return None
+
+
+def test_a_slow_judge_or_final_read_is_not_asked_again(monkeypatch):
+    slow = {lane: _SlowClient() for lane in ("light", "heavy", "spare")}
+    for lane, client in slow.items():
+        monkeypatch.setitem(agent.CLIENTS, lane, client)
+    session = _session("I need a ceramic mug")
+    messages = [{"role": "user", "content": "{}"}]
+    assert session._complete("final", messages, None, None) is None
+    assert "final" in session.timed_out
+    assert slow["spare"].posts == 1
+    assert session._complete("final", messages, None, None) is None
+    assert slow["spare"].posts == 1
+    assert session._complete("judge", messages, None, None) is None
+    assert "judge" in session.timed_out
+    assert slow["heavy"].posts == 1 and slow["light"].posts == 0
+    assert session._complete("judge", messages, None, None) is None
+    assert slow["heavy"].posts == 1
+    line = _line("ceramic mug")
+    prod = _product("p-aaaaaaaaaaaa", price=10, title="ceramic mug")
+    assert session._final_judge(line, prod) is None
+
+
+class _ChattyModel(StubModel):
+    def __init__(self, store: FakeStore, replies: list[object]) -> None:
+        super().__init__(store)
+        self.replies = list(replies)
+        self.extract_asks: list[dict] = []
+
+    def post(self, path: str, json_data: dict | None = None, **_kw):
+        data = json_data or {}
+        if path != "/environment/call":
+            content = data["messages"][-1]["content"]
+            if '"task": "extract"' in content:
+                self.extract_asks.append(json.loads(content))
+                reply = self.replies.pop(0) if self.replies else {}
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+        return super().post(path, data, **_kw)
+
+
+def test_junk_product_retries_once_then_falls_back_to_the_request_noun(monkeypatch):
+    request = "Up in the hills it is chucking it down, so for a formal occasion I need a ceramic mug, sets range please"
+    rows = [_listing(1, "ceramic mug", 900, color="blue"), _listing(2, "ceramic mug", 700, color="red")]
+    store = FakeStore(rows, request, noun="formal occasion")
+    model = _ChattyModel(store, [{"product": "formal occasion", "key_attrs": []}, {"product": "sets range", "key_attrs": []}])
+    for lane in ("light", "heavy", "spare"):
+        monkeypatch.setitem(agent.CLIENTS, lane, model)
+    agent.agent_main(store.problem())
+    assert len(model.extract_asks) == 2
+    assert "rejected" in model.extract_asks[1]
+    searches = [args["q"] for name, args in store.calls if name == "s"]
+    assert searches and searches[0] == "ceramic mug"
+    assert all(query not in ("formal occasion", "sets range", "occasion", "range") for query in searches)
+    assert store.result is not None and store.result[0] == "buy"
+
+
+def test_valid_model_product_is_used_for_the_first_search(monkeypatch):
+    request = "Hi there, the weather is awful. I want something for the evening, a navy blazer, wool if possible"
+    rows = [_listing(1, "navy blazer", 5000, material="wool"), _listing(2, "navy blazer", 4000, material="wool")]
+    store = FakeStore(rows, request, noun="evening")
+    model = _ChattyModel(store, [{"product": "navy blazer", "key_attrs": ["wool"], "quantity": 1}])
+    for lane in ("light", "heavy", "spare"):
+        monkeypatch.setitem(agent.CLIENTS, lane, model)
+    agent.agent_main(store.problem())
+    assert len(model.extract_asks) == 1
+    searches = [args["q"] for name, args in store.calls if name == "s"]
+    assert searches[0] == "wool navy blazer"
+
+
+def test_chatty_requests_resolve_to_the_item_phrase():
+    import importlib.util
+    from pathlib import Path
+
+    path = Path(__file__).resolve().parents[1] / "tools" / "product_samples.py"
+    spec = importlib.util.spec_from_file_location("product_samples", path)
+    assert spec is not None and spec.loader is not None
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    assert len(module.SAMPLES) >= 15
+    for request, junk, expect in module.SAMPLES:
+        parsed = agent.parse_extract({"product": junk, "key_attrs": []}, request)
+        assert parsed["product"].split()[-1].rstrip("s") == expect.split()[-1].rstrip("s"), (request, parsed["product"])
+        queries = agent.build_queries(parsed["product"], parsed["key_attrs"], parsed.get("synonym"), parsed.get("category") or "")
+        assert queries and queries[0] == parsed["product"]
+        assert all(agent.query_ok(query) for query in queries)
+    plain = agent.fallback_extract("I'd love a pair of jeans, slim fit, dark wash, waist 32")
+    assert plain["product"] == "jeans"
+    assert agent.fallback_extract("I want a size 9 in running shoes, the colour should be grey and the brand Nike")["product"] == "running shoes"
