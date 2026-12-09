@@ -110,6 +110,17 @@ _NOISE = _FUNCTION_WORDS | _NO_PREFERENCE | frozenset(
     attribute attributes
     """.split()
 )
+_STORY_WORDS = frozenset(
+    """
+    monday tuesday wednesday thursday friday saturday sunday weekend weekday weekdays
+    january february march april june july august september october november december
+    today tonight tomorrow yesterday morning afternoon week weeks month months year years
+    must shall may might ought needs wants wanted needed
+    among amongst off because inside outside between during while until since through throughout across along around
+    behind near upon toward towards against beyond despite except unless although though whether whereas once
+    already always never ever again usually every everyone everything next maybe perhaps really quite rather
+    """.split()
+)
 _NULL_VALUES = frozenset(
     {"none", "null", "n/a", "na", "nil", "undefined", "empty", "nan", "-", "n"}
 )
@@ -390,6 +401,7 @@ class Line:
         self.hard_musts: list[str] = []
         self.synonym = ""
         self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
+        self.vocab_cache: tuple[Any, set[str]] | None = None
         self.extra_opens = 0
 
 
@@ -1452,7 +1464,7 @@ def content_words(text: str) -> list[str]:
     found = []
     for word in _WORD.findall(str(text)):
         low = word.lower()
-        if len(low) < 2 or low.isdigit() or low in _NOISE:
+        if len(low) < 2 or low.isdigit() or low in _NOISE or low in _STORY_WORDS:
             continue
         found.append(low)
     return found
@@ -2543,9 +2555,6 @@ def parse_extract(obj: Any, query: str) -> dict[str, Any]:
         if budget < 50:
             base_budget = base.get("budget")
             budget = base_budget if isinstance(base_budget, int) and base_budget >= 50 else None
-    if item and base.get("anchored") and base.get("item"):
-        if not (set(content_words(item)) & set(content_words(str(base["item"])))):
-            item = str(base["item"])
     also = obj.get("also") if isinstance(obj.get("also"), str) else ""
     also = short_phrase(also, 3)
     if not phrase_ok(also):
@@ -4938,7 +4947,7 @@ class Session:
         room = 9 if self.strict else 5
         if line.open_at < len(line.opens) or line.extra_opens >= room or self.max_steps - self.step <= 10:
             return
-        stated = bool(line.hard_musts or line.musts or line.hints)
+        stated = bool(line.hard_musts or line.musts or self._live_hints(line))
         if not stated:
             return
         queued = {pid for _, pid in line.opens}
@@ -5059,7 +5068,7 @@ class Session:
 
         blob = set(prod.tokens)
         count = 0
-        for hint in line.hints:
+        for hint in self._live_hints(line):
             if not all(same_word(word, blob) for word in content_words(hint)):
                 count += 1
         if field_clash(prod, self.query):
@@ -5117,9 +5126,40 @@ class Session:
         theirs -= _PROCESS_WORDS
         return any(same_word(word, shown) for word in theirs)
 
+    def _field_vocab(self, line: Line) -> set[str]:
+        """Words of the field names and field values the catalog shows for this line, once any listing has fields."""
+
+        pool = [item for item in line.pool.values() if item.from_search or not item.anchor]
+        signature = (len(pool), sum(len(item.nested) for item in pool))
+        cached = line.vocab_cache
+        if cached is None or cached[0] != signature:
+            vocab: set[str] = set()
+            for item in pool:
+                for key, raw in item.nested.items():
+                    vocab |= tokens(re.sub(r"[_\-]+", " ", str(key)))
+                    if isinstance(raw, str) and len(raw) <= 60:
+                        vocab |= tokens(raw)
+            cached = (signature, vocab)
+            line.vocab_cache = cached
+        return cached[1]
+
+    def _live_hints(self, line: Line) -> list[str]:
+        """Spoken traits that name something the catalog has a field for. Story words are dropped once fields are visible."""
+
+        vocab = self._field_vocab(line)
+        if not vocab:
+            return list(line.hints)
+        noun = self._core_word(line)
+        kept: list[str] = []
+        for hint in line.hints:
+            words = [w for w in content_words(hint) if w != noun and w not in _PROCESS_WORDS]
+            if re.search(r"\d", hint) or any(same_word(w, vocab) for w in words):
+                kept.append(hint)
+        return kept
+
     def _claims(self, line: Line) -> list[str]:
         found: list[str] = []
-        for text in list(line.hard_musts) + list(line.musts) + list(line.hints):
+        for text in list(line.hard_musts) + list(line.musts) + self._live_hints(line):
             if not isinstance(text, str) or not text.strip() or text in found or bound_kind(text):
                 continue
             found.append(text)
@@ -5879,7 +5919,7 @@ class Session:
         """The shopper's own words about the item, ahead of the product name."""
 
         noun = self._core_word(line)
-        spoken = [split_constraint(must)[1] or must for must in line.musts] + list(line.hints)
+        spoken = [split_constraint(must)[1] or must for must in line.musts] + self._live_hints(line)
         for phrase in spoken:
             words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS][:3]
             if words and noun:
