@@ -1463,3 +1463,10 @@ def test_attribute_tables_and_string_details_become_fields():
 
 def test_story_words_never_name_a_product():
     assert agent.content_words("among the friday school mugs") == ["school", "mugs"]
+
+
+def test_stated_steps_reads_plain_allowance():
+    assert agent.stated_steps("You have 37 steps altogether to get this finished.") == 37
+    assert agent.stated_steps("I walked 20 steps to the shop and 30 steps back.") is None
+    assert agent.stated_steps("You've got 46 steps to do the lot... no more than that.") == 46
+    assert agent.stated_steps("No numbers here.") is None

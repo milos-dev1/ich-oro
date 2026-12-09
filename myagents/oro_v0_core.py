@@ -3456,6 +3456,24 @@ def shorten_query(text: str, level: int) -> str:
     return phrase if phrase_ok(phrase) else parts[-1]
 
 
+_STEPS_RE = re.compile(r"\b(\d{1,3})\s+(?:more\s+)?(?:steps|actions|moves|tool\s+calls)\b", re.I)
+_STEPS_CTX = re.compile(r"\b(?:you|get|got|have|has|allowed|limit|budget|most|more|within|total|altogether|only|exactly|up\s+to)\b", re.I)
+
+
+def stated_steps(text: str) -> int | None:
+    """The step count the shopper names as a limit, when one is named plainly."""
+
+    found: list[int] = []
+    for sentence in _sentence_parts(text or ""):
+        if not _STEPS_CTX.search(sentence):
+            continue
+        for match in _STEPS_RE.finditer(sentence):
+            count = int(match.group(1))
+            if count >= 8:
+                found.append(count)
+    return min(found) if found else None
+
+
 class Session:
     def __init__(self, problem_data: dict[str, Any]) -> None:
         env = problem_data.get("environment") if isinstance(problem_data, dict) else {}
@@ -3470,6 +3488,9 @@ class Session:
             self.max_steps = int(policy.get("max_steps") or 30)
         except (TypeError, ValueError):
             self.max_steps = 30
+        said = stated_steps(self.query)
+        if said is not None and said < self.max_steps:
+            self.max_steps = said
         if self.max_steps < 1:
             self.max_steps = 1
         self.opening = policy.get("opening")
