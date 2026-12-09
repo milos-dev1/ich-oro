@@ -6095,8 +6095,12 @@ class Session:
 
         noun = self._core_word(line)
         spoken = [split_constraint(must)[1] or must for must in line.musts] + self._live_hints(line)
+        vocab = self._field_vocab(line)
         for phrase in spoken:
-            words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS][:3]
+            words = [w for w in content_words(phrase) if w != noun and w not in _PROCESS_WORDS]
+            if vocab:
+                words = [w for w in words if same_word(w, vocab) or re.search(r"\d", w)]
+            words = words[:3]
             if words and noun:
                 query = " ".join(words + [noun])
                 if query not in line.phrasing_tried:

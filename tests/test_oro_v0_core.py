@@ -1420,3 +1420,46 @@ def test_a_plain_refusal_request_is_not_met_by_a_listing_shown_only_for_a_loose_
     line.hard_musts = ["light effects: energy saving"]
     line.musts = list(line.hard_musts)
     assert session._strict_ok(prod, line) is True
+
+
+def _nested(**fields: str) -> agent.Product:
+    prod = agent.Product("p-aaaaaaaaaaaa")
+    prod.stock = True
+    for key, value in fields.items():
+        prod.nested[key.replace("__", " ")] = value
+        prod.texts.append(value)
+        prod.tokens |= agent.tokens(value)
+    return prod
+
+
+def test_field_clash_reads_ranges_partial_values_and_short_names():
+    wide = _nested(input_voltage="9v ~ 24 vdc")
+    assert agent.field_clash(wide, "a hub with 220v input voltage") is True
+    assert agent.field_clash(wide, "a hub with 12v input voltage") is False
+    origin = _nested(movement_country_origin="Mainland China")
+    assert agent.field_clash(origin, "watches whose movement country is China, please.") is False
+    other = _nested(movement_country_origin="Japan")
+    assert agent.field_clash(other, "watches whose movement country is China, please.") is True
+    system = _nested(operating_system="windows 10 pro")
+    assert agent.field_clash(system, "Mini PC running Chrome OS, pls.") is True
+    chrome = _nested(operating_system="chrome os")
+    assert agent.field_clash(chrome, "Mini PC running Chrome OS, pls.") is False
+
+
+def test_a_field_the_shopper_wants_empty_clashes_with_a_filled_one():
+    filled = _nested(dietary_needs="healthier choice")
+    empty = _nested(dietary_needs="none")
+    request = "meat with no dietary needs attached to it at all."
+    assert agent.field_clash(filled, request) is True
+    assert agent.field_clash(empty, request) is False
+
+
+def test_attribute_tables_and_string_details_become_fields():
+    cells = agent.table_cells("ac_adapter=yes; plug_type=cn; memory=8 gb")
+    assert cells == {"ac_adapter": "yes", "plug_type": "cn", "memory": "8 gb"}
+    row = agent.pair_row("item_id: p-aaaaaaaaaaaa | area: Mini PC | attributes_table: plug_type=cn; memory=8 gb")
+    assert row is not None and row["attributes_table"]["plug_type"] == "cn"
+
+
+def test_story_words_never_name_a_product():
+    assert agent.content_words("among the friday school mugs") == ["school", "mugs"]
