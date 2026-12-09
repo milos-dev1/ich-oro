@@ -2010,8 +2010,11 @@ def _said_beside(request: str, words: list[str], before: bool = False) -> list[l
         bits = _WORD.findall(clause)
         if not bits:
             continue
-        marks = [i for i, bit in enumerate(bits) if same_word(words[-1], {bit})]
-        if not marks or not all(same_word(w, set(bits)) for w in words):
+        present = [w for w in words if same_word(w, set(bits))]
+        if not present or len(present) < max(1, len(words) - 1):
+            continue
+        marks = [i for i, bit in enumerate(bits) if same_word(present[-1], {bit})]
+        if not marks:
             continue
         for i in marks:
             after = [
