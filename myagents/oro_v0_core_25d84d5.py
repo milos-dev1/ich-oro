@@ -17,7 +17,7 @@ from typing import Any
 from src.agent.proxy_client import ProxyClient
 
 # Model ids live in this block. Most calls use the cheap model, a minority
-# use the sonnet-class model, and the final check uses the strongest model.
+# use the mid-tier model, and the final check uses the strongest model.
 CHEAP_MODEL = "anthropic/claude-haiku-5.5"
 SONNET_MODEL = "anthropic/claude-sonnet-5.5"
 STRONG_MODEL = "openai/gpt-6-luna"
@@ -217,7 +217,10 @@ _GUIDE_FINAL = (
     "Reply with one JSON object and no other text. "
     "holds is false only when the listing contradicts a requirement. "
     "A requirement that the listing does not mention stays open. "
-    "missing lists only requirements the listing contradicts."
+    "missing lists only requirements the listing contradicts. "
+    "clash lists objects with need and listing_value for a direct contradiction only: "
+    "need is the wording of the request, listing_value is what the listing itself shows "
+    "for that same attribute. Leave clash empty when the listing does not mention it."
 )
 
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
@@ -381,6 +384,8 @@ class Line:
         self.prefs: list[str] = []
         self.hard_musts: list[str] = []
         self.synonym = ""
+        self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
+        self.extra_opens = 0
 
 
 class RepeatGuard:
@@ -1015,7 +1020,7 @@ def revealed_price(obs: Any) -> int | None:
 
 def empty_cart_note(obs: Any) -> bool:
     blob = _observation_text(obs).lower()
-    if any(mark in blob for mark in ("nothing_packed", "blank_cart", "blank cart")):
+    if any(mark in blob for mark in ("blank_cart", "blank cart")) or re.search(r"nothing_[a-z]+ed\b", blob):
         return True
     return len(blob) < 80 and bool(re.search(r"\bempty\b", blob))
 
@@ -1821,16 +1826,29 @@ def _plain_trait(text: str) -> str:
 
 
 _FLAG_VALUES = frozenset("yes no true false none nil n/a na null".split())
+_DISCLAIM = re.compile(
+    r"\b(?:any|anything|whatever|whichever|either|matter|matters|care|cares|fine|flexible|"
+    r"not|no|without|except|avoid|never|rather|instead|than)\b"
+)
+
+
+def _disclaimed(spoken: list[str], start: int, stop: int) -> bool:
+    """True when the words around a mention say the shopper does not insist on it."""
+
+    return bool(_DISCLAIM.search(" ".join(spoken[max(0, start - 4) : stop + 3])))
 
 
 def field_clash(prod: "Product", request: str) -> bool:
     """True when the request names a listing field and the listing holds another value for it."""
 
-    if not prod.nested or not request:
+    if not (prod.nested or prod.shorts) or not request:
         return False
     spoken = [word.lower() for word in _WORD.findall(request)]
     heard = set(spoken)
-    for key, raw in prod.nested.items():
+    pairs = [(key, raw, True) for key, raw in prod.nested.items()]
+    label = max((value for value in prod.shorts.values() if isinstance(value, str)), key=len, default="")
+    pairs += [(key, raw, False) for key, raw in prod.shorts.items() if key not in prod.nested and raw != label]
+    for key, raw, nested in pairs:
         if not isinstance(raw, str) or _nullish(raw):
             continue
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
@@ -1856,7 +1874,132 @@ def field_clash(prod: "Product", request: str) -> bool:
                 if said and held.isdisjoint(said):
                     return True
             continue
+        if any(_disclaimed(spoken, i, i + span) for i in at):
+            continue
+        if not nested and not any(_names_a_value(spoken, i, span) for i in at):
+            continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
+            return True
+    return False
+
+
+def _names_a_value(spoken: list[str], start: int, span: int) -> bool:
+    """True when a content word stands right next to a field name, as a value would."""
+
+    near = spoken[max(0, start - 2) : start] + spoken[start + span : start + span + 2]
+    return any(word not in _NOISE and word not in _POLITE and word not in _CHATTER and len(word) > 1 for word in near)
+
+
+def listing_fields(prod: "Product") -> list[tuple[str, str]]:
+    """Short text fields of a listing as (name, value) pairs."""
+
+    found: list[tuple[str, str]] = []
+    for source in (prod.nested, prod.shorts):
+        for key, raw in source.items():
+            if isinstance(raw, str) and raw.strip() and len(raw) <= 60 and not _ID_FIND.search(raw):
+                found.append((str(key), raw))
+    return found
+
+
+def _plain_value(raw: str) -> list[str]:
+    """Content words of a short field value. Empty for a null, a flag or a long text."""
+
+    low = " ".join(raw.lower().split())
+    if not low or _nullish(low) or low in _FLAG_VALUES:
+        return []
+    bits = [bit for bit in _TOKEN.findall(low) if bit not in _FUNCTION_WORDS]
+    if not bits or len(bits) > 3 or all(bit.isdigit() for bit in bits):
+        return []
+    return bits
+
+
+def named_slots(request: str, pool: list["Product"], core: str | None) -> dict[str, list[list[str]]]:
+    """Fields of the catalog that hold different values across listings, with the values the request spells out."""
+
+    spoken = [word.lower() for word in _WORD.findall(request or "")]
+    heard = set(spoken)
+    if not heard:
+        return {}
+    seen: dict[str, dict[str, list[str]]] = {}
+    for prod in pool:
+        for key, raw in listing_fields(prod):
+            bits = _plain_value(raw)
+            if not bits:
+                continue
+            value = " ".join(bits)
+            seen.setdefault(key, {})[value] = bits
+    named: dict[str, list[list[str]]] = {}
+    for key, values in seen.items():
+        if len(values) < 2:
+            continue
+        if core and any(same_word(core, set(bits)) for bits in values.values()):
+            continue
+        for bits in values.values():
+            if not all(same_word(bit, heard) for bit in bits):
+                continue
+            at = [i for i, word in enumerate(spoken) if word == bits[0] or same_word(bits[0], {word})]
+            if not at or any(_disclaimed(spoken, i, i + len(bits)) for i in at):
+                continue
+            named.setdefault(key, []).append(bits)
+    return named
+
+
+def slot_clash(prod: "Product", named: dict[str, list[list[str]]], request: str) -> bool:
+    """True when a field the request spells out a value for holds another value in this listing."""
+
+    if not named:
+        return False
+    heard = set(word.lower() for word in _WORD.findall(request or ""))
+    for key, raw in listing_fields(prod):
+        wanted = named.get(key)
+        if not wanted:
+            continue
+        bits = _plain_value(raw)
+        if not bits:
+            continue
+        have = set(bits)
+        if any(all(same_word(bit, have) for bit in want) for want in wanted):
+            continue
+        if any(same_word(bit, heard) for bit in bits):
+            continue
+        return True
+    return False
+
+
+_INCIDENTAL = frozenset(
+    "for with fits fit compatible works work using use instead like than without not no includes include plus".split()
+)
+
+
+def names_the_kind(prod: "Product", core: str, exempt: set[str] | None = None) -> bool:
+    """True when some text of the listing names the item as the thing itself, not as a companion."""
+
+    for text in prod.texts:
+        spoken = [word.lower() for word in _WORD.findall(text)]
+        for i, word in enumerate(spoken):
+            if not same_word(core, {word}):
+                continue
+            links = [prev for prev in spoken[max(0, i - 3) : i] if prev in _INCIDENTAL]
+            if not links or all(prev in (exempt or ()) for prev in links):
+                return True
+    return False
+
+
+_SOLD_RE = re.compile(r"\b(?:sold\s+out|out\s+of\s+stock|unavailable|no\s+longer\s+available|not\s+available)\b", re.I)
+_NEGATED_RE = re.compile(r"\b(?:not|never|no\s+longer|isn't|aren't|wasn't|without)\s+(?:yet\s+|currently\s+)?$", re.I)
+_NOTED_PRICE = re.compile(
+    r"\b(?:now|currently|repriced|costs?|priced(?:\s+at)?|price\s+(?:is|now|of))\b\D{0,12}(\d[\d,]*(?:\.\d+)?)",
+    re.I,
+)
+
+
+def notes_say_sold_out(prod: "Product") -> bool:
+    """True when any text of the listing says it cannot be bought, unless that is negated."""
+
+    for text in prod.texts:
+        for match in _SOLD_RE.finditer(text):
+            if _NEGATED_RE.search(text[max(0, match.start() - 14) : match.start()]):
+                continue
             return True
     return False
 
@@ -1938,7 +2081,7 @@ _HINT_RE = re.compile(
 _POLITE = frozenset("pls please plz thanks thank ta cheers kindly".split())
 _TALK = frozenset(
     "list order orders step steps message messages whole lot brief note plan sure fits fit end buying "
-    "house kids lads lad shift shifts night week weeks days day price pennies cents cap budget".split()
+    "price pennies cents cap budget".split()
 )
 
 
@@ -3047,6 +3190,7 @@ class Session:
         self.shift_tries = 0
         self.repair_tries = 0
         self.judged: set[str] = set()
+        self.clashes: set[str] = set()
         self.repair_cart = False
         self.empty_close: set[str] = set()
         self.decline_blocked = False
@@ -3862,6 +4006,7 @@ class Session:
                 if grouped is not None:
                     return grouped
             self._queue_opens(line)
+            self._verify_open(line)
             if line.open_at < len(line.opens) and (not self.endgame or (line.open_at == 0 and not self._time_low())):
                 tool_name, pid = line.opens[line.open_at]
                 return {"op": "open", "tool": tool_name, "ids": [pid], "line": line}
@@ -4048,6 +4193,7 @@ class Session:
         payload = {
             "task": "final",
             "product": line.label,
+            "request": (self.query or "")[:600],
             "requirements": requirements[:12],
             "listing": {
                 "price": prod.price,
@@ -4068,6 +4214,9 @@ class Session:
         parsed = parse_json_blob(content)
         if not isinstance(parsed, dict):
             return None
+        if self._grounded_clash(prod, parsed.get("clash")):
+            self.clashes.add(prod.id)
+            return False
         missing = parsed.get("missing")
         if isinstance(missing, list) and any(str(item).strip() for item in missing):
             return False
@@ -4075,11 +4224,34 @@ class Session:
             return False
         return True
 
+    def _grounded_clash(self, prod: Product, found: Any) -> bool:
+        """A claimed contradiction counts only when both sides can be found in the request and the listing."""
+
+        if not isinstance(found, list):
+            return False
+        shown = tokens(self._listing_text(prod))
+        heard = tokens(self.query or "")
+        for item in found[:4]:
+            if not isinstance(item, dict):
+                continue
+            need = [word for word in content_words(str(item.get("need") or "")) if word not in _PROCESS_WORDS]
+            have = [word for word in content_words(str(item.get("listing_value") or "")) if word not in _PROCESS_WORDS]
+            if not need or not have:
+                continue
+            if not all(same_word(word, heard) for word in need):
+                continue
+            if not all(same_word(word, shown) for word in have):
+                continue
+            if all(same_word(word, shown) for word in need):
+                continue
+            return True
+        return False
+
     def _final_pass(self, line: Line) -> bool:
         """Cart only when no explicit requirement is contradicted. An unseen detail stays open."""
 
         prod = line.chosen
-        if prod is None or not self._can_take(prod, line):
+        if prod is None or not self._can_take(prod, line) or self._reread_blocks(prod, line):
             if prod is not None:
                 line.blocked.add(prod.id)
                 prod.confirmed = False
@@ -4093,7 +4265,7 @@ class Session:
                 verdict = None
             if verdict is not None:
                 self.judged.add(prod.id)
-            if verdict is False and self._alternative(line, prod) is not None:
+            if verdict is False and (self._alternative(line, prod) is not None or prod.id in self.clashes):
                 line.blocked.add(prod.id)
                 prod.confirmed = False
                 return False
@@ -4533,6 +4705,23 @@ class Session:
         if self.compare_tool and len(ids) >= self.compare_min:
             line.compares = [ids[: self.compare_max]]
 
+    def _verify_open(self, line: Line) -> None:
+        """While no listing shows every stated requirement, read one more candidate's record."""
+
+        if not self.inspect or self.endgame or self._time_low() or not line.opens_ready:
+            return
+        if line.open_at < len(line.opens) or line.extra_opens >= 5 or self.max_steps - self.step <= 10:
+            return
+        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+            return
+        queued = {pid for _, pid in line.opens}
+        for prod in self._ranked(line):
+            if prod.opened or prod.id in queued:
+                continue
+            line.opens.append((self.inspect[0].name, prod.id))
+            line.extra_opens += 1
+            return
+
     def _next_verb(self, line: Line) -> Any:
         for value in self._ordered_verbs():
             if value not in line.verbs_tried:
@@ -4672,6 +4861,47 @@ class Session:
         for word in reqs:
             if re.search(rf"\b(?:no|not|without|never)\s+{re.escape(word)}\b", blob):
                 return True
+        if field_clash(prod, self.query):
+            return True
+        return self._slot_clash(prod, line)
+
+    def _slot_clash(self, prod: Product, line: Line) -> bool:
+        """A field the request spells a value for holds another value here, as the catalog shows it."""
+
+        pool = [item for item in line.pool.values() if item.from_search or not item.anchor]
+        signature = (len(pool), sum(len(item.nested) + len(item.shorts) for item in pool), self.query)
+        cached = line.slot_cache
+        if cached is None or cached[0] != signature:
+            cached = (signature, named_slots(self.query or "", pool, self._core_word(line)))
+            line.slot_cache = cached
+        return slot_clash(prod, cached[1], self.query or "")
+
+    def _affordable_at(self, prod: Product, line: Line, price: float) -> bool:
+        saved = prod.price
+        prod.price = price
+        try:
+            return self._affordable(prod, line)
+        finally:
+            prod.price = saved
+
+    def _reread_blocks(self, prod: Product, line: Line) -> bool:
+        """The listing and seller notes, read once more before the cart: sold out, or a price over the cap."""
+
+        if notes_say_sold_out(prod):
+            prod.stock = False
+            return True
+        if not self.plan["budget"]:
+            return False
+        for text in prod.texts:
+            for match in _NOTED_PRICE.finditer(text):
+                try:
+                    noted = float(match.group(1).replace(",", ""))
+                except ValueError:
+                    continue
+                if prod.price is not None and abs(noted - prod.price) < 1e-9:
+                    continue
+                if not self._affordable_at(prod, line, noted):
+                    return True
         return False
 
     def _qualifies(self, prod: Product, line: Line) -> bool:
@@ -4690,6 +4920,8 @@ class Session:
             return False
         core = item_words[-1]
         if not same_word(core, blob):
+            return False
+        if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
             return False
         stated = [
             word
@@ -4855,6 +5087,14 @@ class Session:
             return broader
         return None
 
+    def _shown_listing(self, line: Line) -> bool:
+        """A listing that shows every stated requirement and is not contradicted."""
+
+        return any(
+            self._plausible(prod, line) and self._qualifies(prod, line) and requirement_status(prod, line) == "yes"
+            for prod in line.pool.values()
+        )
+
     def _confirmed(self, line: Line) -> bool:
         return any(self._plausible(prod, line) and self._qualifies(prod, line) for prod in line.pool.values())
 
@@ -4866,6 +5106,8 @@ class Session:
         if self._wants_cheap() and self._untried_phrasing(line):
             return False
         if self._confirmed(line):
+            if line.hard_musts and self._untried_phrasing(line) and not self._shown_listing(line):
+                return False
             if (
                 self._wants_cheap()
                 and line.paging != "none"

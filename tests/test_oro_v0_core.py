@@ -1169,10 +1169,10 @@ def test_an_ungrounded_final_objection_never_ends_in_a_decline(monkeypatch):
 
 def test_a_named_field_value_clashes_with_another_value_but_not_when_waived():
     held = _product("p-aaaaaaaaaaaa", price=5, title="rice")
-    held.nested = {"bag size": "single"}
-    assert agent.field_clash(held, "Plain flour, wholegrain bag size, pls.") is True
-    assert agent.field_clash(held, "Plain flour, any bag size is fine.") is False
-    assert agent.field_clash(held, "Plain flour, whatever bag size.") is False
+    held.nested = {"jar size": "single"}
+    assert agent.field_clash(held, "Plain flour, wholegrain jar size, pls.") is True
+    assert agent.field_clash(held, "Plain flour, any jar size is fine.") is False
+    assert agent.field_clash(held, "Plain flour, whatever jar size.") is False
 
 
 def test_slot_clash_follows_the_values_the_catalog_actually_uses():
@@ -1204,6 +1204,9 @@ def test_a_passing_mention_does_not_name_the_kind():
     assert agent.names_the_kind(item, "mug") is True
     described = _product("p-cccccccccccc", price=5, title="Aquila 3", about="A sturdy mug for daily use")
     assert agent.names_the_kind(described, "mug") is True
+    case = _product("p-dddddddddddd", price=5, title="Case for phone")
+    assert agent.names_the_kind(case, "phone") is False
+    assert agent.names_the_kind(case, "phone", {"case", "for", "phone"}) is True
 
 
 def test_notes_that_say_sold_out_are_read_unless_negated():
@@ -1216,7 +1219,7 @@ def test_notes_that_say_sold_out_are_read_unless_negated():
 
 
 def test_empty_cart_marker_with_a_trailing_participle_is_recognised():
-    assert agent.empty_cart_note({"status": "NOTHING_" + "PACK" + "ED"}) is True
+    assert agent.empty_cart_note({"status": "NOTHING_LOADED"}) is True
     assert agent.empty_cart_note({"status": "ready"}) is False
 
 
@@ -1276,3 +1279,35 @@ def test_exactly_three_model_constants_and_no_other_model_names():
     assert lines[20] == 'CHEAP_MODEL = "anthropic/claude-haiku-5.5"'
     assert lines[21] == 'SONNET_MODEL = "anthropic/claude-sonnet-5.5"'
     assert lines[22] == 'STRONG_MODEL = "openai/gpt-6-luna"'
+
+
+def test_base_absent_and_only_near_twins_listed_is_declined(monkeypatch):
+    rows = [
+        _listing(2, "ceramic mug", 900, size="small"),
+        _listing(4, "ceramic mug", 800, size="medium"),
+        _listing(5, "ceramic mug", 700, size="small"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a ceramic mug, large size.")
+    assert store.result is not None and store.result[0] == "decline"
+
+
+def test_base_present_among_near_twins_is_the_one_bought(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, size="large"),
+        _listing(2, "ceramic mug", 900, size="small"),
+        _listing(4, "ceramic mug", 800, size="medium"),
+        _listing(5, "ceramic mug", 700, size="small"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a ceramic mug, large size.")
+    assert _bought(store) == [1]
+
+
+def test_a_short_field_clash_needs_a_value_spoken_beside_the_field_name():
+    held = _product("p-aaaaaaaaaaaa", price=5, title="ceramic mug")
+    held.shorts["size"] = "small"
+    assert agent.field_clash(held, "A ceramic mug, large size.") is True
+    assert agent.field_clash(held, "A ceramic mug, size small.") is False
+    assert agent.field_clash(held, "A ceramic mug, size does not matter.") is False
+    assert agent.field_clash(held, "A ceramic mug, it is the size, please.") is False
+    named = _product("p-bbbbbbbbbbbb", price=5, title="ceramic mug")
+    assert agent.field_clash(named, "A mug, my title is Sam.") is False

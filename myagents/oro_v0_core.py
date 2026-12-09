@@ -1841,11 +1841,14 @@ def _disclaimed(spoken: list[str], start: int, stop: int) -> bool:
 def field_clash(prod: "Product", request: str) -> bool:
     """True when the request names a listing field and the listing holds another value for it."""
 
-    if not prod.nested or not request:
+    if not (prod.nested or prod.shorts) or not request:
         return False
     spoken = [word.lower() for word in _WORD.findall(request)]
     heard = set(spoken)
-    for key, raw in prod.nested.items():
+    pairs = [(key, raw, True) for key, raw in prod.nested.items()]
+    label = max((value for value in prod.shorts.values() if isinstance(value, str)), key=len, default="")
+    pairs += [(key, raw, False) for key, raw in prod.shorts.items() if key not in prod.nested and raw != label]
+    for key, raw, nested in pairs:
         if not isinstance(raw, str) or _nullish(raw):
             continue
         words = [word.lower() for word in _WORD.findall(re.sub(r"[_\-]+", " ", key))]
@@ -1873,9 +1876,18 @@ def field_clash(prod: "Product", request: str) -> bool:
             continue
         if any(_disclaimed(spoken, i, i + span) for i in at):
             continue
+        if not nested and not any(_names_a_value(spoken, i, span) for i in at):
+            continue
         if not all(same_word(word, heard) for word in value if word not in _FUNCTION_WORDS):
             return True
     return False
+
+
+def _names_a_value(spoken: list[str], start: int, span: int) -> bool:
+    """True when a content word stands right next to a field name, as a value would."""
+
+    near = spoken[max(0, start - 2) : start] + spoken[start + span : start + span + 2]
+    return any(word not in _NOISE and word not in _POLITE and word not in _CHATTER and len(word) > 1 for word in near)
 
 
 def listing_fields(prod: "Product") -> list[tuple[str, str]]:
@@ -1959,7 +1971,7 @@ _INCIDENTAL = frozenset(
 )
 
 
-def names_the_kind(prod: "Product", core: str) -> bool:
+def names_the_kind(prod: "Product", core: str, exempt: set[str] | None = None) -> bool:
     """True when some text of the listing names the item as the thing itself, not as a companion."""
 
     for text in prod.texts:
@@ -1967,7 +1979,8 @@ def names_the_kind(prod: "Product", core: str) -> bool:
         for i, word in enumerate(spoken):
             if not same_word(core, {word}):
                 continue
-            if not any(prev in _INCIDENTAL for prev in spoken[max(0, i - 3) : i]):
+            links = [prev for prev in spoken[max(0, i - 3) : i] if prev in _INCIDENTAL]
+            if not links or all(prev in (exempt or ()) for prev in links):
                 return True
     return False
 
@@ -4908,7 +4921,7 @@ class Session:
         core = item_words[-1]
         if not same_word(core, blob):
             return False
-        if not names_the_kind(prod, core):
+        if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
             return False
         stated = [
             word
