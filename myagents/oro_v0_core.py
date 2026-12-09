@@ -217,7 +217,10 @@ _GUIDE_FINAL = (
     "Reply with one JSON object and no other text. "
     "holds is false only when the listing contradicts a requirement. "
     "A requirement that the listing does not mention stays open. "
-    "missing lists only requirements the listing contradicts."
+    "missing lists only requirements the listing contradicts. "
+    "clash lists objects with need and listing_value for a direct contradiction only: "
+    "need is the wording of the request, listing_value is what the listing itself shows "
+    "for that same attribute. Leave clash empty when the listing does not mention it."
 )
 
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
@@ -382,6 +385,7 @@ class Line:
         self.hard_musts: list[str] = []
         self.synonym = ""
         self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
+        self.extra_opens = 0
 
 
 class RepeatGuard:
@@ -1898,14 +1902,13 @@ def _plain_value(raw: str) -> list[str]:
 
 
 def named_slots(request: str, pool: list["Product"], core: str | None) -> dict[str, list[list[str]]]:
-    """Fields of the catalog whose values repeat across listings, with the values the request spells out."""
+    """Fields of the catalog that hold different values across listings, with the values the request spells out."""
 
     spoken = [word.lower() for word in _WORD.findall(request or "")]
     heard = set(spoken)
     if not heard:
         return {}
     seen: dict[str, dict[str, list[str]]] = {}
-    counts: dict[str, dict[str, int]] = {}
     for prod in pool:
         for key, raw in listing_fields(prod):
             bits = _plain_value(raw)
@@ -1913,10 +1916,9 @@ def named_slots(request: str, pool: list["Product"], core: str | None) -> dict[s
                 continue
             value = " ".join(bits)
             seen.setdefault(key, {})[value] = bits
-            counts.setdefault(key, {})[value] = counts.setdefault(key, {}).get(value, 0) + 1
     named: dict[str, list[list[str]]] = {}
     for key, values in seen.items():
-        if len(values) < 2 or max(counts[key].values()) < 2:
+        if len(values) < 2:
             continue
         if core and any(same_word(core, set(bits)) for bits in values.values()):
             continue
@@ -3175,6 +3177,7 @@ class Session:
         self.shift_tries = 0
         self.repair_tries = 0
         self.judged: set[str] = set()
+        self.clashes: set[str] = set()
         self.repair_cart = False
         self.empty_close: set[str] = set()
         self.decline_blocked = False
@@ -3990,6 +3993,7 @@ class Session:
                 if grouped is not None:
                     return grouped
             self._queue_opens(line)
+            self._verify_open(line)
             if line.open_at < len(line.opens) and (not self.endgame or (line.open_at == 0 and not self._time_low())):
                 tool_name, pid = line.opens[line.open_at]
                 return {"op": "open", "tool": tool_name, "ids": [pid], "line": line}
@@ -4176,6 +4180,7 @@ class Session:
         payload = {
             "task": "final",
             "product": line.label,
+            "request": (self.query or "")[:600],
             "requirements": requirements[:12],
             "listing": {
                 "price": prod.price,
@@ -4196,12 +4201,38 @@ class Session:
         parsed = parse_json_blob(content)
         if not isinstance(parsed, dict):
             return None
+        if self._grounded_clash(prod, parsed.get("clash")):
+            self.clashes.add(prod.id)
+            return False
         missing = parsed.get("missing")
         if isinstance(missing, list) and any(str(item).strip() for item in missing):
             return False
         if parsed.get("holds") is False:
             return False
         return True
+
+    def _grounded_clash(self, prod: Product, found: Any) -> bool:
+        """A claimed contradiction counts only when both sides can be found in the request and the listing."""
+
+        if not isinstance(found, list):
+            return False
+        shown = tokens(self._listing_text(prod))
+        heard = tokens(self.query or "")
+        for item in found[:4]:
+            if not isinstance(item, dict):
+                continue
+            need = [word for word in content_words(str(item.get("need") or "")) if word not in _PROCESS_WORDS]
+            have = [word for word in content_words(str(item.get("listing_value") or "")) if word not in _PROCESS_WORDS]
+            if not need or not have:
+                continue
+            if not all(same_word(word, heard) for word in need):
+                continue
+            if not all(same_word(word, shown) for word in have):
+                continue
+            if all(same_word(word, shown) for word in need):
+                continue
+            return True
+        return False
 
     def _final_pass(self, line: Line) -> bool:
         """Cart only when no explicit requirement is contradicted. An unseen detail stays open."""
@@ -4221,7 +4252,7 @@ class Session:
                 verdict = None
             if verdict is not None:
                 self.judged.add(prod.id)
-            if verdict is False and self._alternative(line, prod) is not None:
+            if verdict is False and (self._alternative(line, prod) is not None or prod.id in self.clashes):
                 line.blocked.add(prod.id)
                 prod.confirmed = False
                 return False
@@ -4660,6 +4691,23 @@ class Session:
                 line.opens.append(item)
         if self.compare_tool and len(ids) >= self.compare_min:
             line.compares = [ids[: self.compare_max]]
+
+    def _verify_open(self, line: Line) -> None:
+        """While no listing shows every stated requirement, read one more candidate's record."""
+
+        if not self.inspect or self.endgame or self._time_low() or not line.opens_ready:
+            return
+        if line.open_at < len(line.opens) or line.extra_opens >= 5 or self.max_steps - self.step <= 10:
+            return
+        if not (line.hard_musts or line.musts) or self._shown_listing(line):
+            return
+        queued = {pid for _, pid in line.opens}
+        for prod in self._ranked(line):
+            if prod.opened or prod.id in queued:
+                continue
+            line.opens.append((self.inspect[0].name, prod.id))
+            line.extra_opens += 1
+            return
 
     def _next_verb(self, line: Line) -> Any:
         for value in self._ordered_verbs():

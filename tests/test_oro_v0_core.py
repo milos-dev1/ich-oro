@@ -895,3 +895,384 @@ def test_words_after_the_product_name_become_hints_but_a_refusal_does_not():
     assert agent.request_hints("Garden hose, flexible brass fittings, pls.", "hose") == ["flexible brass fittings"]
     assert agent.request_hints("A kettle with a copper base plate, pls.", "kettle") == ["copper base plate"]
     assert agent.request_hints("A stool that comes with no cushion fitted.", "stool") == []
+
+
+# ---------------------------------------------------------------------------
+# A small fake store that answers the discovered tools, and a stub model client.
+# ---------------------------------------------------------------------------
+
+import ast
+import io
+import tokenize
+from pathlib import Path
+
+import pytest
+
+_AGENT_PATH = Path(agent.__file__)
+
+
+def _tool(name: str, description: str, properties: dict, required: list[str] | None = None) -> dict:
+    return {
+        "type": "function",
+        "function": {
+            "name": name,
+            "description": description,
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": required or [],
+                "properties": properties,
+            },
+        },
+    }
+
+
+class FakeStore:
+    """Answers search, detail, hold, contents, order and decline calls from a list of listing rows."""
+
+    def __init__(self, rows: list[dict], query: str, noun: str = "ceramic mug", budget: int | None = None) -> None:
+        self.rows = rows
+        self.query = query
+        self.noun = noun
+        self.budget = budget
+        self.held: dict[str, int] = {}
+        self.calls: list[tuple[str, dict]] = []
+        self.result: tuple[str, dict] | None = None
+        self.tools = [
+            _tool(
+                "s",
+                "Search by words.",
+                {"q": {"type": "string", "minLength": 1, "maxLength": 80}, "row_first": {"type": "integer", "minimum": 0}},
+                ["q"],
+            ),
+            _tool("d", "Read the full record of one listing.", {"item_id": {"type": "string", "maxLength": 40}}, ["item_id"]),
+            _tool(
+                "hold",
+                "Hold a listing for the visit.",
+                {
+                    "item_id": {"type": "string", "maxLength": 40},
+                    "qty": {"type": "integer", "minimum": 1, "maximum": 20},
+                },
+                ["item_id"],
+            ),
+            _tool("show", "Show the basket and the total.", {}),
+            _tool("pay", "Place the order. The visit ends.", {}),
+            _tool("stop", "Decline without ordering. The visit ends.", {}),
+        ]
+
+    def problem(self) -> dict:
+        return {
+            "environment": {
+                "binding": {"episode_id": "e"},
+                "policy_view": {"query": self.query, "max_steps": 30, "tools": self.tools},
+            }
+        }
+
+    def call(self, name: str, args: dict) -> dict:
+        self.calls.append((name, args))
+        if name == "s":
+            wanted = set(str(args.get("q", "")).lower().split())
+            hits = []
+            for row in self.rows:
+                blob = " ".join(str(v) for v in row.values() if isinstance(v, str)).lower().split()
+                if wanted & set(blob):
+                    hits.append(row)
+            return {"observation": {"results": hits[:10], "total": len(hits)}, "finished": False}
+        if name == "d":
+            for row in self.rows:
+                if row["id"] == args.get("item_id"):
+                    return {"observation": row, "finished": False}
+            return {"observation": {"error": "unknown"}, "finished": False}
+        if name == "hold":
+            self.held[args["item_id"]] = args.get("qty", 1)
+            return {"observation": {"ok": True}, "finished": False}
+        if name == "show":
+            contents = [{"item_id": key, "units": value} for key, value in self.held.items()]
+            return {"observation": {"contents": contents, "sum": 0}, "finished": False}
+        if name == "pay":
+            self.result = ("buy", dict(self.held))
+            return {"observation": {"ok": True}, "finished": True}
+        if name == "stop":
+            self.result = ("decline", {})
+            return {"observation": {"ok": True}, "finished": True}
+        return {"observation": {"error": "unknown_tool"}, "finished": False}
+
+
+class StubModel:
+    """Routes environment calls to the store. The model side answers only the brief and the final read."""
+
+    timeout = 40
+    max_retries = 1
+
+    def __init__(self, store: FakeStore, judge=None) -> None:
+        self.store = store
+        self.judge = judge
+
+    def post(self, path: str, json_data: dict | None = None, **_kw):
+        data = json_data or {}
+        if path == "/environment/call":
+            action = data["action"]
+            return self.store.call(action["name"], action["args"])
+        content = data["messages"][-1]["content"]
+        reply = None
+        if content.startswith("JOB read_request"):
+            reply = {
+                "wishes": [{"name": self.store.noun, "quantity": 1, "constraints": []}],
+                "messages": 2,
+            }
+            if self.store.budget:
+                reply["budget"] = self.store.budget
+        elif '"task": "final"' in content:
+            payload = json.loads(content)
+            reply = self.judge(payload) if self.judge else {"holds": True}
+        elif '"task": "extract"' in content:
+            reply = {}
+        if reply is None:
+            return None
+        return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+
+
+def _listing(number: int, title: str, price: int, **fields: object) -> dict:
+    row = {"id": "p-%012x" % number, "title": title, "price": price, "in_stock": True, "stock": 5}
+    row.update(fields)
+    return row
+
+
+def _visit(monkeypatch, rows, query, budget=None, judge=None):
+    store = FakeStore(rows, query, budget=budget)
+    for lane in ("light", "heavy", "spare"):
+        monkeypatch.setitem(agent.CLIENTS, lane, StubModel(store, judge))
+    agent.agent_main(store.problem())
+    return store
+
+
+def _bought(store: FakeStore) -> list[int]:
+    assert store.result is not None, "the visit must end with a finish"
+    assert store.result[0] == "buy"
+    return sorted(int(key[2:], 16) for key in store.result[1])
+
+
+def test_twin_with_a_changed_attribute_is_not_bought_when_the_base_is_listed(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, color="blue"),
+        _listing(2, "ceramic mug", 900, color="red"),
+        _listing(4, "ceramic mug", 800, color="red"),
+        _listing(5, "ceramic mug", 700, color="green"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.")
+    assert _bought(store) == [1]
+
+
+def test_twin_with_a_changed_nested_attribute_is_not_bought(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, attrs={"colour": "blue"}),
+        _listing(2, "ceramic mug", 900, attrs={"colour": "red"}),
+        _listing(4, "ceramic mug", 800, attrs={"colour": "red"}),
+        _listing(5, "ceramic mug", 700, attrs={"colour": "green"}),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.")
+    assert _bought(store) == [1]
+
+
+def test_a_sold_out_twin_that_is_cheaper_is_not_bought(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, color="blue"),
+        _listing(6, "ceramic mug", 500, color="blue", in_stock=False, stock=0),
+        _listing(4, "ceramic mug", 800, color="red"),
+        _listing(5, "ceramic mug", 700, color="red"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.")
+    assert _bought(store) == [1]
+
+
+def test_a_sold_out_note_in_a_nested_record_blocks_the_twin(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, color="blue"),
+        _listing(6, "ceramic mug", 500, color="blue", seller={"note": "This one is sold out until next month."}),
+        _listing(4, "ceramic mug", 800, color="red"),
+        _listing(5, "ceramic mug", 700, color="red"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.")
+    assert _bought(store) == [1]
+
+
+def test_a_price_note_above_the_cap_blocks_the_twin(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1400, color="blue"),
+        _listing(6, "ceramic mug", 1000, color="blue", seller={"note": "Price is now 2600 pennies."}),
+        _listing(4, "ceramic mug", 800, color="red"),
+        _listing(5, "ceramic mug", 700, color="red"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug. Cap is 1500 pennies.", budget=1500)
+    assert _bought(store) == [1]
+
+
+def test_only_other_kinds_of_item_mentioning_the_noun_in_passing_are_declined(monkeypatch):
+    rows = [
+        _listing(7, "wall charger", 900, color="blue", about="A charger that works with a ceramic mug warmer."),
+        _listing(8, "wall charger", 800, color="red"),
+        _listing(9, "phone case", 300, color="blue"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.")
+    assert store.result is not None and store.result[0] == "decline"
+
+
+def test_a_listing_confirmed_on_every_stated_requirement_is_still_bought(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200, color="blue", size="large"),
+        _listing(2, "ceramic mug", 900, color="blue", size="small"),
+        _listing(4, "ceramic mug", 800, color="red", size="large"),
+        _listing(5, "ceramic mug", 700, color="red", size="small"),
+    ]
+    store = _visit(monkeypatch, rows, "I need a large blue ceramic mug.")
+    assert _bought(store) == [1]
+
+
+def test_plain_requests_still_take_the_cheapest_stocked_listing(monkeypatch):
+    rows = [
+        _listing(1, "ceramic mug", 1200),
+        _listing(2, "ceramic mug", 900),
+        _listing(4, "ceramic mug", 800),
+        _listing(5, "ceramic mug", 1700),
+        _listing(6, "ceramic mug", 100, in_stock=False, stock=0),
+    ]
+    store = _visit(monkeypatch, rows, "I need a ceramic mug.")
+    assert _bought(store) == [4]
+
+
+def test_a_grounded_clash_from_the_final_read_declines_when_only_a_near_miss_is_left(monkeypatch):
+    rows = [
+        _listing(2, "ceramic mug", 900, color="red"),
+        _listing(5, "ceramic mug", 700, color="green"),
+    ]
+
+    def judge(payload: dict) -> dict:
+        shown = payload["listing"]["fields"].get("color", "")
+        return {"holds": False, "clash": [{"need": "blue", "listing_value": shown}]}
+
+    store = _visit(monkeypatch, rows, "I need a blue ceramic mug.", judge=judge)
+    assert store.result is not None and store.result[0] == "decline"
+
+
+def test_an_ungrounded_final_objection_never_ends_in_a_decline(monkeypatch):
+    rows = [
+        _listing(2, "ceramic mug", 900, color="red"),
+        _listing(5, "ceramic mug", 700, color="green"),
+    ]
+
+    def judge(payload: dict) -> dict:
+        return {"holds": False, "clash": [{"need": "purple", "listing_value": "teal"}]}
+
+    store = _visit(monkeypatch, rows, "I need a mug.", judge=judge)
+    assert store.result is not None and store.result[0] == "buy"
+
+
+def test_a_named_field_value_clashes_with_another_value_but_not_when_waived():
+    held = _product("p-aaaaaaaaaaaa", price=5, title="rice")
+    held.nested = {"bag size": "single"}
+    assert agent.field_clash(held, "Plain flour, wholegrain bag size, pls.") is True
+    assert agent.field_clash(held, "Plain flour, any bag size is fine.") is False
+    assert agent.field_clash(held, "Plain flour, whatever bag size.") is False
+
+
+def test_slot_clash_follows_the_values_the_catalog_actually_uses():
+    def listing(number: int, hue: str, title: str = "mug") -> agent.Product:
+        prod = _product("p-%012x" % number, price=10, title=title)
+        prod.shorts["hue"] = hue
+        return prod
+
+    pool = [listing(1, "blue"), listing(2, "red"), listing(3, "red"), listing(4, "blue")]
+    named = agent.named_slots("I need a blue mug", pool, "mug")
+    assert "hue" in named
+    assert agent.slot_clash(pool[1], named, "I need a blue mug") is True
+    assert agent.slot_clash(pool[0], named, "I need a blue mug") is False
+    waived = agent.named_slots("I need a mug, not blue", pool, "mug")
+    assert waived == {}
+    unnamed = agent.named_slots("I need a mug", pool, "mug")
+    assert unnamed == {}
+    # A bare number never names a value, and a value that holds the item noun is a title, not an attribute.
+    counts = [_product("p-%012x" % n, price=10, title="mug", count=str(n)) for n in range(1, 5)]
+    assert agent.named_slots("I need 3 mugs", counts, "mug") == {}
+    titled = [_product("p-%012x" % n, price=10, title=f"mug {n}") for n in range(1, 5)]
+    assert agent.named_slots("I need mug 3", titled, "mug") == {}
+
+
+def test_a_passing_mention_does_not_name_the_kind():
+    holder = _product("p-aaaaaaaaaaaa", price=5, title="wall charger", about="works with a mug warmer")
+    assert agent.names_the_kind(holder, "mug") is False
+    item = _product("p-bbbbbbbbbbbb", price=5, title="ceramic mug")
+    assert agent.names_the_kind(item, "mug") is True
+    described = _product("p-cccccccccccc", price=5, title="Aquila 3", about="A sturdy mug for daily use")
+    assert agent.names_the_kind(described, "mug") is True
+
+
+def test_notes_that_say_sold_out_are_read_unless_negated():
+    sold = _product("p-aaaaaaaaaaaa", price=5, title="mug", note="Currently sold out.")
+    assert agent.notes_say_sold_out(sold) is True
+    fine = _product("p-bbbbbbbbbbbb", price=5, title="mug", note="This is not sold out.")
+    assert agent.notes_say_sold_out(fine) is False
+    back = _product("p-cccccccccccc", price=5, title="mug", note="No longer sold out, restocked.")
+    assert agent.notes_say_sold_out(back) is False
+
+
+def test_empty_cart_marker_with_a_trailing_participle_is_recognised():
+    assert agent.empty_cart_note({"status": "NOTHING_" + "PACK" + "ED"}) is True
+    assert agent.empty_cart_note({"status": "ready"}) is False
+
+
+def test_chatter_words_that_look_like_task_text_are_not_kept():
+    for word in ("house", "kids", "lads", "lad", "shift", "shifts", "night", "week", "weeks", "days", "day"):
+        assert word not in agent._TALK
+
+
+def _scan_strings_and_comments(text: str) -> list[tuple[int, str]]:
+    found: list[tuple[int, str]] = []
+    for node in ast.walk(ast.parse(text)):
+        if isinstance(node, ast.Constant) and isinstance(node.value, str):
+            found.append((node.lineno, node.value))
+    for tok in tokenize.generate_tokens(io.StringIO(text).readline):
+        if tok.type == tokenize.COMMENT:
+            found.append((tok.start[0], tok.string))
+    return found
+
+
+def test_agent_file_is_clean_for_the_static_rules():
+    raw = _AGENT_PATH.read_bytes()
+    assert b"\r" not in raw
+    assert len(raw) < 950_000
+    text = raw.decode("utf-8")
+    banned = (
+        "abstain allowance bag beside conclude contrast datasheet examine finalize "
+        "glimpse goods hunt lookup pack particulars rummage seek settle specs stash "
+        "trolley weigh withdraw"
+    ).split()
+    for lineno, chunk in _scan_strings_and_comments(text):
+        low = chunk.lower()
+        for word in banned:
+            assert word not in low, (lineno, word)
+    tree = ast.parse(text)
+    allowed = {"__future__", "json", "random", "re", "src", "time", "typing"}
+    imported: set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            imported |= {alias.name.split(".")[0] for alias in node.names}
+        elif isinstance(node, ast.ImportFrom):
+            imported.add((node.module or "").split(".")[0])
+        elif isinstance(node, ast.Call) and isinstance(node.func, ast.Name):
+            assert node.func.id not in ("eval", "exec", "__import__", "open")
+    assert imported <= allowed
+    for match in re.finditer(r"ProxyClient\(", text):
+        assert re.search(r"max_retries=[1-9]", text[match.start() : match.start() + 200])
+
+
+def test_exactly_three_model_constants_and_no_other_model_names():
+    lines = _AGENT_PATH.read_text(encoding="utf-8").split("\n")
+    hits = [
+        index
+        for index, line in enumerate(lines, 1)
+        if re.search(r"claude|gpt|luna|haiku|anthropic/|openai/", line, re.I)
+    ]
+    assert hits == [21, 22, 23]
+    assert lines[20] == 'CHEAP_MODEL = "anthropic/claude-haiku-5.5"'
+    assert lines[21] == 'SONNET_MODEL = "anthropic/claude-sonnet-5.5"'
+    assert lines[22] == 'STRONG_MODEL = "openai/gpt-6-luna"'
