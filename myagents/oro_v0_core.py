@@ -2099,7 +2099,7 @@ def _squash(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", str(text).lower())
 
 
-def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
+def claim_state(prod: "Product", claim: str, noun: set[str], populated: set[str] | None = None) -> str:
     """yes, no, or unsure for one stated trait, read from the named fields of the listing.
 
     A field whose name is said in the trait decides it. Without such a field the
@@ -2121,6 +2121,10 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
         if not key_words or not all(same_word(w, sayset) for w in key_words):
             continue
         rest = [w for w in say if not same_word(w, set(key_words)) and w not in noun and w not in _GENERIC_KEY]
+        if has_prop:
+            spoken_value = [w for w in content_words(value) if w not in _PROCESS_WORDS and w not in noun and w not in _GENERIC_KEY]
+            if spoken_value:
+                rest = spoken_value
         if not rest:
             continue
         named = True
@@ -2134,6 +2138,8 @@ def claim_state(prod: "Product", claim: str, noun: set[str]) -> str:
     if has_prop:
         prop_set = {w for w in content_words(re.sub(r"[_\-]+", " ", prop)) if w not in noun and w not in _GENERIC_KEY}
         for key in getattr(prod, "nulls", ()):
+            if populated is not None and key not in populated:
+                continue
             key_words = [w for w in content_words(re.sub(r"[_\-]+", " ", key)) if w not in _GENERIC_KEY and w not in noun]
             if key_words and all(same_word(w, prop_set) for w in key_words):
                 return "no"
@@ -5282,13 +5288,17 @@ class Session:
 
     def _claim_states(self, prod: Product, line: Line) -> list[tuple[str, str]]:
         claims = self._claims(line)
-        signature = (id(line), len(prod.nested), len(prod.shorts), len(prod.texts), tuple(claims))
+        signature = (id(line), len(prod.nested), len(prod.shorts), len(prod.texts), tuple(claims), len(self.seen))
         cached = prod.claim_cache.get(signature)
         if cached is None:
             noun = self._noun_set(line)
-            cached = [(claim, claim_state(prod, claim, noun)) for claim in claims]
+            populated = {key for item in self.seen_products() for key in item.shorts}
+            cached = [(claim, claim_state(prod, claim, noun, populated)) for claim in claims]
             prod.claim_cache = {signature: cached}
         return cached
+
+    def seen_products(self) -> list[Product]:
+        return [item for other in self.lines for item in other.pool.values()]
 
     def _claim_clash(self, prod: Product, line: Line) -> bool:
         return any(state == "no" for _claim, state in self._claim_states(prod, line))
@@ -5297,8 +5307,25 @@ class Session:
         noun = self._noun_set(line)
         return any(claim_named(prod, claim, noun) for prod in line.pool.values() if prod.nested)
 
+    def _text_shows(self, prod: Product, line: Line, claim: str) -> bool:
+        """True when every content word of the trait appears somewhere in the listing's own text."""
+
+        noun = self._noun_set(line)
+        _prop, value = split_constraint(claim)
+        words = [w for w in content_words(value or claim) if w not in _PROCESS_WORDS and w not in noun and w not in _GENERIC_KEY]
+        return bool(words) and all(same_word(w, prod.tokens) for w in words)
+
+    def _loose_open(self, prod: Product, line: Line) -> list[str]:
+        """Stated traits the listing neither shows in a field nor names anywhere in its text."""
+
+        return [
+            claim
+            for claim, state in self._claim_states(prod, line)
+            if state != "yes" and not self._text_shows(prod, line, claim)
+        ]
+
     def _fully_shown(self, line: Line) -> bool:
-        """True when some listing of the line is stocked, fits, and has every stated trait confirmed by its own fields."""
+        """True when some listing of the line is stocked, fits, and shows every stated trait."""
 
         key = (self.step, len(line.pool), len(line.blocked))
         cached = line.full_cache
@@ -5306,10 +5333,10 @@ class Session:
             return cached[1]
         found = False
         for item in line.pool.values():
-            if item.stock is False or item.id in line.blocked or not (item.opened or item.nested):
+            if item.stock is False or item.id in line.blocked:
                 continue
             states = self._claim_states(item, line)
-            if not states or any(state != "yes" for _claim, state in states):
+            if not states or any(state == "no" for _claim, state in states) or self._loose_open(item, line):
                 continue
             if self._qualifies(item, line):
                 found = True
@@ -5320,8 +5347,8 @@ class Session:
     def _strict_ok(self, prod: Product, line: Line) -> bool:
         """With a plain-refusal request, no stated trait may be contradicted by the listing's own fields.
 
-        A trait the listing is silent on counts once the listing has been opened, but only while no
-        other listing of the line is confirmed on every trait."""
+        A trait the listing is silent on counts once the listing has been read, but only while no
+        other listing of the line shows every trait."""
 
         if not self.strict:
             return True
@@ -5332,14 +5359,15 @@ class Session:
             return False
         if not line.hard_musts and not line.musts:
             return False
-        if all(state == "yes" for _claim, state in states):
+        silent = self._loose_open(prod, line)
+        if not silent:
             return True
         if self.inspect and not prod.nested:
             return False
         if self.inspect and sum(1 for item in line.pool.values() if item.nested) < 3:
             return False
-        for claim, state in states:
-            if state != "yes" and self._slot_known(line, claim):
+        for claim in silent:
+            if self._slot_known(line, claim):
                 return False
         return not self._fully_shown(line)
 
@@ -5602,6 +5630,20 @@ class Session:
 
     def _confirmed(self, line: Line) -> bool:
         return any(self._plausible(prod, line) and self._qualifies(prod, line) for prod in line.pool.values())
+
+    def _paged_enough(self, line: Line) -> bool:
+        """With a plain-refusal request, keep paging a few more pages until some listing shows every stated trait."""
+
+        if not self._confirmed(line):
+            return False
+        if not self.strict or line.pages_fetched >= 4 or not self._claims(line):
+            return True
+        for item in line.pool.values():
+            if item.stock is False or item.id in line.blocked or not self._qualifies(item, line):
+                continue
+            if all(state == "yes" or self._text_shows(item, line, claim) for claim, state in self._claim_states(item, line)):
+                return True
+        return False
 
     def _search_settled(self, line: Line) -> bool:
         if self._time_low() or self.endgame:
@@ -6178,7 +6220,7 @@ class Session:
                 and self._advance_phrasing(line)
             ):
                 return
-        if self._confirmed(line) and (line.pages_fetched >= 2 or line.paging == "none"):
+        if self._paged_enough(line) and (line.pages_fetched >= 2 or line.paging == "none"):
             wider = self._wants_cheap() or self._hint_gap(line)
             if wider and not self._time_low() and not self.endgame and self._advance_phrasing(line):
                 return
@@ -6207,7 +6249,7 @@ class Session:
         token = cursor.strip() if isinstance(cursor, str) else ""
         token_or_none = token if present else None
         look_further = page_further(line.pages_fetched, token_or_none) or keep_paging(
-            self._confirmed(line), token_or_none
+            self._paged_enough(line), token_or_none
         )
         if line.pages_fetched >= 8:
             self._halt_search(line)
@@ -6219,7 +6261,7 @@ class Session:
         elif line.paging == "page":
             if not fresh:
                 self._halt_search(line)
-            elif line.page is not None and (line.pages_fetched < 2 or not self._confirmed(line)):
+            elif line.page is not None and (line.pages_fetched < 2 or not self._paged_enough(line)):
                 jump = next_offset(obs, line.page, len(rows))
                 line.page = jump if jump is not None else line.page + 1
             else:
