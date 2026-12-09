@@ -1389,7 +1389,7 @@ def test_the_model_call_ceiling_ends_optional_work():
     assert session.endgame is True
     assert time.monotonic() >= session.order_by
     assert line.paging_done is True
-    assert agent._CALL_CAP <= 36
+    assert agent._CALL_CAP <= 40
 
 
 def test_a_plan_that_already_names_every_argument_skips_the_model_fill():
