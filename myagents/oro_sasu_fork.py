@@ -4144,7 +4144,7 @@ class CatalogNotes:
             item = self.items[self.entry_item(entry) - 1]
             need = str(entry['need']).strip()
             if need in item.dropped:
-                item.dropped.remove(need)
+                item.dropped = [x for x in item.dropped if x != need]
             if need not in item.musts + item.told:
                 item.told.append(need)
             added.add(need)
@@ -4742,7 +4742,9 @@ class SearchDepth:
         for number, item in enumerate(self.items, 1):
             mine = [i for i in held if self.item_number(i) == number] if keep_held else []
             pick = next((i for i in mine if self.buyable(i) and i in self.full and (self.price_of(i) is not None) and self.clause_needs(i, number)), None)
-            alt = self.clause_fit(number, plan)
+            needs = [need for owner, need in self.needs_now() if owner == number]
+            # Without stated needs, do not invent a cheaper search-rank alt (often a near-miss).
+            alt = self.clause_fit(number, plan) if needs else None
             if pick and alt and (self.brief.get('pick') == 'cheapest') and ((self.price_of(alt) or 0.0) < (self.price_of(pick) or 0.0)):
                 pick = alt
             pick = pick or alt
@@ -4760,7 +4762,8 @@ class SearchDepth:
         plan: dict[str, int] = {}
         open_items: list[int] = []
         for number, item in enumerate(self.items, 1):
-            alt = self.clause_fit(number, plan)
+            needs = [need for owner, need in self.needs_now() if owner == number]
+            alt = self.clause_fit(number, plan) if needs else None
             mine = next((i for i in held if self.item_number(i) == number and i in self.full and self.buyable(i) and (self.price_of(i) is not None) and (self.unstated_need(i, number) is None) and (self.phrase_fit(i, number) is not False)), None)
             if mine and alt and (self.brief.get('pick') == 'cheapest') and ((self.price_of(alt) or 0.0) < (self.price_of(mine) or 0.0)):
                 mine = alt
@@ -4774,6 +4777,9 @@ class SearchDepth:
         pool: list[Any] = [None]
         if open_items:
             number = open_items[0]
+            needs = [need for owner, need in self.needs_now() if owner == number]
+            if not needs:
+                return {}
             pool = [i for i in self.ranked_candidates(number) if i not in plan and self.unstated_need(i, number) is None and (self.phrase_fit(i, number) is not False)]
         for extra in pool[:self.limits.judged_fill_tries]:
             trial = dict(plan)
@@ -13363,7 +13369,12 @@ class PickDesk:
         line = lines[0] if len(lines) == 1 else None
         order = self.pick_order(self.pick_pool(number))
         rule = self.brief.get('pick')
+        needs = [need for owner, need in self.needs_now() if owner == number]
         line_bad = bool(line) and (line not in order or bool(self.pool_state(line, number)[0]))
+        # With no stated needs yet, do not invent a cart line from search rank
+        # (near-miss rows are often listed first). Keep an existing good line only.
+        if not needs:
+            return {'winner': line if line in order and (not line_bad) else None, 'line': line, 'line_bad': line_bad, 'line_verdict': None, 'order': order[:6]}
         pending = [i for i in order if i not in self.full and i != line]
         if line in order and (not line_bad):
             pending = [i for i in pending if order.index(i) < order.index(line)] if rule in RANKED else []
@@ -13374,10 +13385,12 @@ class PickDesk:
             self.open_fact_pages(ids, keep)
             self.trace.append({'kind': 'final_pick', 'step': 'open', 'item': number, 'ids': ids})
         states = {i: self.pool_state(i, number) for i in order}
-        winner = line if line in order and (not line_bad) and rule not in RANKED else None
+        # Keep only rows with no failed need and no still-open need (silence after
+        # detail is not enough to win; a soft judge must not waive verification).
+        winner = line if line in order and (not line_bad) and (not states.get(line, ([], []))[1]) and rule not in RANKED else None
         for ident in order if winner is None else []:
             failing, unproven = states[ident]
-            if failing or (unproven and ident != line and (self.judged_fit(ident, number, spent) is not True)):
+            if failing or unproven:
                 continue
             winner = ident
             break
