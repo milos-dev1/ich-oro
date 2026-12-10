@@ -12,6 +12,7 @@ import json
 import random
 import re
 import time
+from dataclasses import dataclass
 from typing import Any
 
 from src.agent.proxy_client import ProxyClient
@@ -352,6 +353,146 @@ _GUIDE_DECIDE = (
     "Do not invent identifiers."
 )
 
+ATTR_READ_CONTRACT = (
+    "When a listing field names the same trait as a stated need, that field decides fit: "
+    "key spellings and synonyms match; one list element is enough; units may differ in wording "
+    "but not in meaning; a longer phrase may contain the needed words. "
+    "A key that repeats the product kind plus the trait still counts. "
+    "A field for a different trait on the same item does not decide the need "
+    "(for example handle shade versus body shade). "
+    "If no attribute names the trait, the title, description, or another field may carry the value; "
+    "a bare number with no trait name decides nothing. "
+    "A category label may imply kind constraints and must match the item kind. "
+    "Rules about avoiding another listing's value are met unless this record shows that value. "
+    "Sold-out rows and rows above the money cap never fit."
+)
+
+ROW_SNIFF_CONTRACT = (
+    "You see search-result summaries only; full attribute pages were not opened. "
+    "For one shopping line, judge each summary against its requirements using the reading rules below. "
+    "A row breaks a requirement when its text shows a conflicting value or a different product kind. "
+    "A row meets a requirement when its text shows a matching value. "
+    "Silence on a requirement is neither met nor broken; do not judge price, stock, or budget here. "
+    "Omit rows that neither break nor meet anything. "
+    'Return one JSON object only: {"breaks": [ids], "met": {"<id>": <count of requirements visibly met>}}.'
+)
+
+
+@dataclass(frozen=True)
+class NeedRecord:
+    line_idx: int
+    text: str
+    origin: str
+
+
+@dataclass(frozen=True)
+class RowSniffVerdict:
+    met_count: int
+    breaks: bool
+
+
+def provenance_tag(origin: str) -> str:
+    labels = {
+        "firm_request": "from the request",
+        "shopper_turn": "from the shopper",
+        "cross_listing": "from another listing",
+    }
+    return labels.get(origin, "from the request")
+
+
+def line_force_pairs(line: "Line", line_idx: int = 1) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for need in list(line.hard_musts or []) + list(line.musts or []) + list(line.prefs or []):
+        if need in line.dropped:
+            continue
+        out.append((line_idx, need))
+    for need in line.told:
+        if need not in line.dropped:
+            out.append((line_idx, need))
+    return out
+
+
+def format_force_ledger(
+    session: "Session",
+    *,
+    tags: bool = False,
+    line: "Line | None" = None,
+) -> str:
+    plan = session.plan or {}
+    parts: list[str] = []
+    many = len(session.lines) > 1
+    for number, item in enumerate(session.lines, 1):
+        if line is not None and item is not line:
+            continue
+        live = [
+            need
+            for need in list(item.hard_musts or []) + list(item.musts or []) + list(item.prefs or []) + list(item.told)
+            if need not in item.dropped
+        ]
+        tagged = []
+        for need in live:
+            suffix = f" [{provenance_tag(item.need_origin.get(need, 'firm_request'))}]" if tags else ""
+            tagged.append(f"{need}{suffix}")
+        head = f"item {number}: {item.label}" if many else f"item: {item.label}"
+        if item.category:
+            head += f" (store label: {item.category})"
+        head += f", quantity {item.qty}"
+        req = "; ".join(tagged) if tagged else "none beyond the product kind"
+        parts.append(f"{head}; requirements: {req}")
+    budget = plan.get("budget")
+    if isinstance(budget, dict) and budget.get("amount") is not None:
+        scope = budget.get("scope") or "total"
+        parts.append(f"money cap: {budget['amount']} ({scope})")
+    pick = str(plan.get("pick") or "any")
+    if pick == "cheapest":
+        parts.append("pick policy: lowest price among fits")
+    elif pick in ("most", "least"):
+        parts.append(f"pick policy: {pick} among fits")
+    else:
+        parts.append("pick policy: any fit")
+    if plan.get("in_stock_only", True) is not False:
+        parts.append("in stock only")
+    return "\n".join(f"- {part}" for part in parts)
+
+
+def frozen_need_key(line: "Line", line_idx: int = 1) -> tuple[str, ...]:
+    return tuple(sorted({text for _idx, text in line_force_pairs(line, line_idx)}))
+
+
+def parse_row_sniff_blob(content: Any) -> dict[str, RowSniffVerdict] | None:
+    parsed = parse_json_blob(content) if isinstance(content, str) else content
+    if not isinstance(parsed, dict):
+        return None
+    breaks_raw = parsed.get("breaks")
+    met_raw = parsed.get("met")
+    if breaks_raw is None and met_raw is None:
+        return None
+    out: dict[str, RowSniffVerdict] = {}
+    if isinstance(met_raw, dict):
+        for ident, count in met_raw.items():
+            try:
+                n = int(count)
+            except (TypeError, ValueError):
+                n = 0
+            out[str(ident)] = RowSniffVerdict(max(0, n), False)
+    if isinstance(breaks_raw, list):
+        for ident in breaks_raw:
+            out[str(ident)] = RowSniffVerdict(0, True)
+    return out
+
+
+def row_sniff_record(prod: "Product", *, limit: int = 480) -> dict[str, Any]:
+    row = compact_row(prod, needs=None, within_cap=True, request="")
+    row.pop("within_cap", None)
+    blob = json.dumps(row, default=str)
+    if len(blob) > limit:
+        blob = blob[:limit]
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        return {"id": prod.id, "name": row.get("name"), "attrs": row.get("attrs")}
+
+
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
 _ROLE_NAMES = frozenset(
     {
@@ -530,6 +671,10 @@ class Line:
         self.decide_fallback = False
         self.decide_exclude: set[str] = set()
         self.decide_rerun = 0
+        self.told: list[str] = []
+        self.dropped: set[str] = set()
+        self.need_origin: dict[str, str] = {}
+        self.row_sniff: dict[str, RowSniffVerdict] = {}
 
 
 class RepeatGuard:
@@ -4520,6 +4665,9 @@ class Session:
         self.veto_counts: dict[str, int] = {}
         self.drop_reasons: dict[str, int] = {}
         self.decide_reruns = 0
+        self.open_mark: set[str] = set()
+        self.row_sniffs = 0
+        self.pages_primed = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4726,6 +4874,8 @@ class Session:
                     "veto_counts": dict(self.veto_counts),
                     "drop_reasons": dict(self.drop_reasons),
                     "decide_ok": len(self.decide_ok),
+                    "row_sniffs": self.row_sniffs,
+                    "pages_primed": self.pages_primed,
                 },
             )
         except Exception:
@@ -5312,6 +5462,7 @@ class Session:
                 line.hard_musts = list(line.musts)
             for line in self.lines:
                 self._ground_line(line)
+            self._stamp_need_origins()
             return
         sentences = _sentence_parts(self.query) or [self.query]
         for line in self.lines:
@@ -5347,6 +5498,13 @@ class Session:
             line.hard_musts = list(line.musts)
         for line in self.lines:
             self._ground_line(line)
+        self._stamp_need_origins()
+
+    def _stamp_need_origins(self) -> None:
+        for line in self.lines:
+            for need in list(line.musts) + list(line.hard_musts):
+                if need not in line.need_origin:
+                    line.need_origin[need] = "firm_request"
 
     def _cap_quantities(self) -> None:
         caps: list[int] = []
@@ -5502,6 +5660,7 @@ class Session:
                     line.decide = self._buy_from_prod(line, best, "ask skipped")
                     self.decide_ok.add(best.id)
             if self._should_ask(line):
+                # GRAFT:SHOPPER_PROBE — interview lanes (Part C worker)
                 question = self._question(line)
                 if question:
                     return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
@@ -5568,6 +5727,7 @@ class Session:
         if swap is not None:
             return swap
         if self._ready_to_buy():
+            # GRAFT:BASKET_REVIEW — pre-buy basket review (Part B worker)
             mode = self._finish_value("buy") if self.finish_tool and self.buy_tool is self.finish_tool else None
             if self.finish_tool and self.buy_tool is self.finish_tool and mode is None and self._needs_finish_enum():
                 return None
@@ -5577,6 +5737,7 @@ class Session:
             question = self._stop_question()
             if question is not None:
                 return question
+            # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
             return self._decline_intent()
         if self.endgame:
             for line in self.lines:
@@ -5590,6 +5751,7 @@ class Session:
                 question = self._stop_question()
                 if question is not None:
                     return question
+                # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
                 return self._decline_intent()
         pending = self._pending_search()
         if pending is not None:
@@ -5658,6 +5820,7 @@ class Session:
             line.held and line.chosen and (line.chosen.id in self.recover_ids or self._qualifies(line.chosen, line))
             for line in self.lines
         ):
+            # GRAFT:BASKET_REVIEW — pre-buy basket review (Part B worker)
             bought = self._buy_intent()
             if bought is not None:
                 return bought
@@ -5671,6 +5834,7 @@ class Session:
         rescued = self._rescue_intent()
         if rescued is not None:
             return rescued
+        # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
         return self._decline_intent()
 
     def _rescue_intent(self) -> dict[str, Any] | None:
@@ -6286,7 +6450,9 @@ class Session:
         chosen = self._choose(line)
         if chosen and chosen.id not in ids:
             ids.append(chosen.id)
-        ids = ids[:want]
+        ranked = self._ranked(line)
+        rank_pos = {prod.id: index for index, prod in enumerate(ranked)}
+        ids = sorted(dict.fromkeys(ids), key=lambda pid: rank_pos.get(pid, 10**6))[:want]
         opens: list[tuple[str, str]] = []
         for index, pid in enumerate(ids):
             tools = self.inspect if index == 0 else self.inspect[:1]
@@ -6298,6 +6464,110 @@ class Session:
                 line.opens.append(item)
         if self.compare_tool and len(ids) >= self.compare_min:
             line.compares = [ids[: self.compare_max]]
+
+    def _line_index(self, line: Line) -> int:
+        try:
+            return self.lines.index(line) + 1
+        except ValueError:
+            return 1
+
+    def _row_sniff_needs(self, line: Line) -> tuple[str, ...]:
+        return frozen_need_key(line, self._line_index(line))
+
+    def _row_sniff_verdict(self, line: Line, prod_id: str) -> RowSniffVerdict | None:
+        kept = line.row_sniff.get(prod_id)
+        needs = getattr(line, "_row_sniff_key", None)
+        if kept is None:
+            return None
+        if needs != self._row_sniff_needs(line):
+            return None
+        return kept
+
+    def sniff_rows(self, line: Line, product_ids: list[str]) -> None:
+        if not product_ids or self._capped():
+            return
+        needs = self._row_sniff_needs(line)
+        if not needs:
+            return
+        if not self.budget.allow("judge") and self.budget.used.get("judge", 0) >= _ROLE_BUDGET.get("judge", 1):
+            return
+        todo: list[str] = []
+        for pid in dict.fromkeys(product_ids):
+            if pid not in line.pool:
+                continue
+            prod = line.pool[pid]
+            if prod.opened and prod.nested:
+                continue
+            if self._row_sniff_verdict(line, pid) is not None:
+                continue
+            todo.append(pid)
+            if len(todo) >= min(6, max(1, _ROLE_BUDGET.get("judge", 1) * 4)):
+                break
+        if not todo:
+            return
+        header = format_force_ledger(self, tags=False, line=line)
+        rows_block = "\n".join(f"{pid}: {json.dumps(row_sniff_record(line.pool[pid]), default=str)}" for pid in todo)
+        prompt = (
+            f"{ROW_SNIFF_CONTRACT}\n\n{ATTR_READ_CONTRACT}\n\n"
+            f"LINE AND REQUIREMENTS:\n{header}\n\nSEARCH HITS:\n{rows_block}"
+        )
+        data = self._complete(
+            "judge",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        content = (message_of(data).get("content") if data else "") or ""
+        verdicts = parse_row_sniff_blob(content)
+        line._row_sniff_key = needs  # type: ignore[attr-defined]
+        if verdicts is None:
+            return
+        self.row_sniffs += 1
+        for pid in todo:
+            verdict = verdicts.get(pid, RowSniffVerdict(0, False))
+            line.row_sniff[pid] = verdict
+
+    def prime_product_pages(self, line: Line, ids: list[str], *, keep: int | None = None) -> list[str]:
+        if not self.inspect or self._time_low():
+            return []
+        room = self.max_steps - self.step
+        default_k = 4 if len(self.lines) <= 1 else 3
+        if self.calls >= 28 or room <= 10:
+            k = 2
+        else:
+            k = keep if keep is not None else default_k
+        k = max(1, min(k, 6))
+        queued = {pid for _, pid in line.opens}
+        opened: list[str] = []
+        batch: list[str] = []
+        for pid in ids:
+            if len(opened) >= k:
+                break
+            prod = line.pool.get(pid)
+            if prod is None or prod.opened or pid in self.open_mark:
+                continue
+            if pid in queued:
+                continue
+            line.opens.append((self.inspect[0].name, pid))
+            queued.add(pid)
+            self.open_mark.add(pid)
+            batch.append(pid)
+            opened.append(pid)
+            self.pages_primed += 1
+        if self.compare_tool and len(batch) >= self.compare_min and room > 8:
+            line.compares = [batch[: self.compare_max]]
+        return opened
+
+    def _sniff_sort_key(self, line: Line, prod: Product) -> tuple[int, int, int]:
+        verdict = self._row_sniff_verdict(line, prod.id)
+        if verdict is None:
+            return (1, 0, 0 if prod.opened else 1)
+        if verdict.breaks:
+            return (2, 0, 0 if prod.opened else 1)
+        return (0, -verdict.met_count, 0 if prod.opened else 1)
 
     def _note_drop(self, reason: str) -> None:
         self.drop_reasons[reason] = self.drop_reasons.get(reason, 0) + 1
@@ -6366,9 +6636,18 @@ class Session:
             return 0
         if len(self.lines) > 1:
             limit = min(limit, 2)
+        ranked = self._ranked(line)
+        ids = [
+            prod.id
+            for prod in ranked
+            if not prod.opened and prod.id not in line.decide_exclude
+        ]
+        primed = self.prime_product_pages(line, ids, keep=limit)
+        if primed:
+            return len(primed)
         queued = {pid for _, pid in line.opens}
         added = 0
-        for prod in self._finalists(line, 8):
+        for prod in ranked:
             if prod.opened or prod.id in queued or prod.id in line.decide_exclude:
                 continue
             line.opens.append((self.inspect[0].name, prod.id))
@@ -6453,15 +6732,10 @@ class Session:
         ]
 
         def order(group: list[Product]) -> list[Product]:
-            fitting: list[Product] = []
-            for prod in group:
-                if self._qualifies(prod, line):
-                    fitting.append(prod)
-                elif aisle_covers(prod, line, self.query or "") and self._aisle_ok(prod, line):
-                    # Keep a right-aisle row even when a noun filter missed.
-                    fitting.append(prod)
-                else:
-                    self._note_drop("no_fit")
+            fitting = list(group)
+            sniff_ids = [prod.id for prod in fitting if not (prod.opened and prod.nested)]
+            if sniff_ids:
+                self.sniff_rows(line, sniff_ids)
 
             def shown(prod: Product) -> int:
                 return 0 if requirement_status(prod, line) == "yes" else 1
@@ -6488,6 +6762,7 @@ class Session:
                 return sorted(
                     fitting,
                     key=lambda prod: (
+                        self._sniff_sort_key(line, prod),
                         aisle_rank(prod),
                         shown(prod),
                         hinted(prod),
@@ -6501,6 +6776,7 @@ class Session:
             return sorted(
                 fitting,
                 key=lambda prod: (
+                    self._sniff_sort_key(line, prod),
                     aisle_rank(prod),
                     shown(prod),
                     hinted(prod),
@@ -6728,13 +7004,6 @@ class Session:
         return not self._contradicts(prod, line)
 
     def _contradicts(self, prod: Product, line: Line) -> bool:
-        blob = self._listing_text(prod).lower()
-        reqs: list[str] = []
-        for must in line.hard_musts or line.musts:
-            reqs.extend(word for word in content_words(must) if word not in _PROCESS_WORDS)
-        for word in reqs:
-            if re.search(rf"\b(?:no|not|without|never)\s+{re.escape(word)}\b", blob):
-                return True
         if field_clash(prod, self.query):
             return True
         if self._claim_clash(prod, line):
@@ -6790,29 +7059,6 @@ class Session:
             return False
         if not self._affordable(prod, line):
             return False
-        blob = tokens(self._listing_text(prod))
-        source = line.base_query if phrase_ok(line.base_query) else line.label
-        item_words = [word for word in content_words(source) if word not in _PROCESS_WORDS][:5]
-        if not item_words:
-            item_words = [word for word in content_words(line.label) if word not in _PROCESS_WORDS][:5]
-        if not item_words:
-            return False
-        core = item_words[-1]
-        if not same_word(core, blob):
-            return False
-        if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
-            return False
-        if self._other_kind(prod, line):
-            return False
-        stated = [
-            word
-            for word in item_words
-            if word == core or same_word(word, tokens(self.query or ""))
-        ]
-        if len(stated) >= 2:
-            overlap = [word for word in stated if same_word(word, blob)]
-            if len(overlap) < 2 and not _title_covered(prod, stated):
-                return False
         if self._contradicts(prod, line):
             return False
         if requirement_status(prod, line) == "no":
@@ -6837,12 +7083,7 @@ class Session:
     def _hard_veto(self, prod: Product, line: Line) -> bool:
         """Sold out, over the money cap, or an explicit structured contradiction."""
 
-        if self._buy_veto_kind(prod, line):
-            return True
-        # Text-only negation without a structured field still blocks non-decide paths.
-        if self._contradicts(prod, line) and prod.id not in self.decide_ok:
-            return True
-        return False
+        return self._buy_veto_kind(prod, line) is not None
 
     def _soft_take(self, prod: Product, line: Line) -> bool:
         """Fit for decide/ask: silent fields stay open; only hard vetoes block."""
@@ -6916,17 +7157,14 @@ class Session:
                 break
         # Never send only one row when more qualifying rows exist.
         if len(rows) < 2:
-            for prod in list(line.pool.values()):
+            for prod in self._ranked(line) + list(line.pool.values()):
                 if prod.stock is False or not self._affordable(prod, line):
                     self._note_drop("stock_or_cap")
                     continue
                 if not self._aisle_ok(prod, line):
                     self._note_drop("aisle_audience")
                     continue
-                if self._qualifies(prod, line) or aisle_covers(prod, line, request):
-                    add(prod)
-                else:
-                    self._note_drop("no_fit")
+                add(prod)
                 if len(rows) >= 12:
                     break
         if not rows:
@@ -7216,6 +7454,8 @@ class Session:
             "product": line.label,
             "quantity": line.qty,
             "money": self.plan.get("budget"),
+            "requirements_ledger": format_force_ledger(self, tags=True, line=line),
+            "reading_contract": ATTR_READ_CONTRACT,
             "rows": rows,
         }
         messages = [
@@ -7383,8 +7623,29 @@ class Session:
             and not aisle_audience_veto(prod, self.query or "")
         ]
         walk = plain if plain else ranked
+        walk = sorted(walk, key=lambda prod: self._sniff_sort_key(line, prod))
+        top_ids = [prod.id for prod in walk if not prod.opened][:6]
+        if top_ids:
+            self.prime_product_pages(line, top_ids, keep=3)
         for prod in walk:
             if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
+                continue
+            verdict = self._row_sniff_verdict(line, prod.id)
+            if verdict is not None and verdict.breaks:
+                continue
+            if requirement_status(prod, line) == "no":
+                continue
+            if field_clash(prod, self.query):
+                continue
+            if not self._strict_ok(prod, line):
+                continue
+            if verdict is not None and verdict.met_count > 0:
+                return prod
+        for prod in walk:
+            if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
+                continue
+            verdict = self._row_sniff_verdict(line, prod.id)
+            if verdict is not None and verdict.breaks:
                 continue
             if requirement_status(prod, line) == "no":
                 continue
