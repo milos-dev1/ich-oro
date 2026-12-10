@@ -63,6 +63,8 @@ _LANE_ORDER = {
     "switch": ("light",),
     "fill": ("light", "heavy"),
     "repair": ("light",),
+    "probe_plan": ("heavy", "light", "spare"),
+    "probe_hear": ("heavy", "light"),
 }
 _CALL_CAP = 40
 _DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
@@ -76,6 +78,8 @@ _ROLE_BUDGET = {
     "switch": 2,
     "fill": 12,
     "repair": 3,
+    "probe_plan": 1,
+    "probe_hear": 3,
 }
 
 _ID_EXACT = re.compile(r"p-[0-9a-fA-F]{6,}\Z")
@@ -491,6 +495,502 @@ def row_sniff_record(prod: "Product", *, limit: int = 480) -> dict[str, Any]:
         return json.loads(blob)
     except json.JSONDecodeError:
         return {"id": prod.id, "name": row.get("name"), "attrs": row.get("attrs")}
+
+
+# Shopper interview contracts (fresh wording; ≤2 ask messages total).
+PROBE_PLAN_CONTRACT = (
+    "You select which product attributes a shopping agent should ask about. "
+    "Shoppers keep a few unspoken preferences; a question only reveals one when it names "
+    "that exact property. Naming a property the shopper does not care about wastes part of a message. "
+    "You receive the request, each item with constraints already settled by the request, and a "
+    "numbered list of attribute keys seen on opened listing pages (how often they appear and sample values). "
+    "An unspoken preference may use a property that no listed key names. "
+    "Order picks as: (1) anything the request itself wants checked with the shopper, "
+    "(2) properties the request's story hints at without giving a value, "
+    "(3) common buyer-facing keys on that item's opened pages. "
+    "Skip identifiers, options/variants, aisle/category names, brand/seller/maker fields, and keys "
+    "whose values are already settled by the request. "
+    "label is the full plain property name only (no example values). "
+    'Choose up to COUNT properties per item, best first. Reply with one JSON object only: '
+    '{"ask": [{"item": <item number>, "label": "...", "hint": "short story words or empty"}]}.'
+)
+
+PROBE_HEAR_CONTRACT = (
+    "A shopping agent asked the shopper. Read each answer and reply with one JSON object only:\n"
+    '{"needs": [{"item": <item number>, "need": "property: constraint", '
+    '"points": true when the value must be read from another listing, else false}], '
+    '"drop": [{"item": <item number>, "property": "requirement the shopper now gives up"}], '
+    '"free": [{"item": <item number>, "property": "..."}], '
+    '"crowded": [<question numbers whose answer objects to how many things were asked at once>]}\n'
+    "needs: every firm preference an answer states, with the exact value or limit. "
+    "Copy the value wording from the answer. "
+    "free: properties the shopper said they do not mind about. "
+    "crowded: only when the answer is about asking fewer questions at a time, not about the product."
+)
+
+# Fresh exclusion patterns for probe lane keys (not Wren regex paste).
+_PROBE_SKIP_KEY = re.compile(
+    r"(?i)\b(?:"
+    r"options?|variants?|skus?|asins?|upcs?|eans?|barcodes?|"
+    r"aisles?|names?|titles?|brands?|sellers?|makers?|vendors?|manufacturers?|"
+    r"shops?|stores?|merchants?|"
+    r"\bids?\b|codes?|listing[_ -]?ids?|product[_ -]?ids?|"
+    r"warrant\w*|urls?|links?|images?|photos?"
+    r")\b"
+)
+_PROBE_CATCHALL = re.compile(
+    r"(?i)^(?!.*\b(?:types?|styles?|kinds?|shapes?)\b).*\b(?:"
+    r"features?|functions?|highlights?|specs?|specifications?|"
+    r"descriptions?|includ\w*|accessor\w*|extras?|misc\w*"
+    r")\b"
+)
+
+
+def _probe_key_words(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", str(name or "")).strip().lower())
+
+
+def key_table_v0(session: "Session") -> list[tuple[str, str, int, list[str]]]:
+    """Attribute keys from opened full pages only, grouped by line category/label."""
+
+    groups: dict[str, dict[str, Any]] = {}
+    for line in session.lines:
+        label = (line.category or line.label or "listings").strip() or "listings"
+        for prod in line.pool.values():
+            if not prod.opened or not prod.nested:
+                continue
+            group = groups.setdefault(label, {"n": 0, "keys": {}})
+            group["n"] += 1
+            seen: set[str] = set()
+            for key, value in prod.nested.items():
+                name = _probe_key_words(plain_key(key) or key)
+                if not name or name in seen:
+                    continue
+                if identity_key(key) or _PROBE_SKIP_KEY.search(name):
+                    continue
+                seen.add(name)
+                slot = group["keys"].setdefault(name, {"n": 0, "values": []})
+                slot["n"] += 1
+                text = str(value).strip().lower()
+                if text and text not in slot["values"] and len(text) <= 40:
+                    slot["values"].append(text[:40])
+    table: list[tuple[str, str, int, list[str]]] = []
+    for label, group in sorted(groups.items(), key=lambda kv: -kv[1]["n"]):
+        kept = 0
+        for name, slot in sorted(group["keys"].items(), key=lambda kv: (-kv[1]["n"], len(kv[0]))):
+            values = [v for v in slot["values"] if v][:4]
+            if not values:
+                continue
+            mean = sum(len(v) for v in values) / max(1, len(values))
+            if mean > 40:
+                continue
+            table.append((label, name, int(slot["n"]), values))
+            kept += 1
+            if kept >= 12:
+                break
+    return table
+
+
+def _probe_owner(session: "Session", label: str) -> int:
+    plain = _probe_key_words(label)
+    for number, line in enumerate(session.lines, 1):
+        own = _probe_key_words(line.category or line.label or "")
+        if own and (own == plain or own in plain or plain in own):
+            return number
+    return 1 if len(session.lines) == 1 else 0
+
+
+def lane_keys_v0(
+    session: "Session",
+    number: int,
+    table: list[tuple[str, str, int, list[str]]],
+) -> list[str]:
+    """Deterministic probe keys for one line: unsettled first, catch-alls last."""
+
+    if number < 1 or number > len(session.lines):
+        return []
+    line = session.lines[number - 1]
+    settled = {_probe_key_words(split_constraint(m)[0] or m) for m in list(line.musts) + list(line.told)}
+    settled |= {_probe_key_words(m) for m in line.dropped}
+    rows = [
+        (name, carried, values)
+        for label, name, carried, values in table
+        if _probe_owner(session, label) in (0, number)
+    ]
+    if len(session.lines) == 1 and not rows:
+        rows = [(name, carried, values) for _label, name, carried, values in table]
+    every = [
+        name
+        for name, _carried, _values in rows
+        if not any(
+            settled_name and (_probe_key_words(name) == settled_name or settled_name in _probe_key_words(name))
+            for settled_name in settled
+            if settled_name
+        )
+    ]
+    primary = [name for name in every if not _PROBE_CATCHALL.search(name)]
+    catch = [name for name in every if _PROBE_CATCHALL.search(name)]
+    return primary + catch
+
+
+def plan_probe_lanes(session: "Session", count: int) -> dict[int, list[str]]:
+    """Plan ≤count probe properties per line from opened keys + model picks."""
+
+    table = key_table_v0(session)
+    settled_lines: list[str] = []
+    for number, line in enumerate(session.lines, 1):
+        live = [m for m in list(line.hard_musts or []) + list(line.musts or []) if m not in line.dropped]
+        settled_lines.append(
+            f"item {number}: {line.label} — already settled: " + ("; ".join(live) if live else "nothing")
+        )
+    listing: list[str] = []
+    last = None
+    for index, (label, name, carried, values) in enumerate(table, 1):
+        if label != last:
+            listing.append(f"category {label!r}:")
+            last = label
+        tag = " [several traits bundled — ask late]" if _PROBE_CATCHALL.search(name) else ""
+        listing.append(f"  {index}. {name} (on {carried}): " + " | ".join(values) + tag)
+    limit = max(1, int(count))
+    prompt = (
+        PROBE_PLAN_CONTRACT.replace("COUNT", str(limit))
+        + "\n\nREQUEST:\n"
+        + (session.query or "")
+        + "\n\nITEMS:\n"
+        + "\n".join(settled_lines)
+        + "\n\nATTRIBUTE KEYS SEEN:\n"
+        + ("\n".join(listing) if listing else "(no opened attribute pages yet)")
+    )
+    plan: dict[str, Any] = {}
+    if table and not session._capped():
+        data = session._complete(
+            "probe_plan",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        parsed = parse_json_blob((message_of(data).get("content") if data else "") or "")
+        if isinstance(parsed, dict):
+            plan = parsed
+    lanes: dict[int, list[str]] = {n: [] for n in range(1, len(session.lines) + 1)}
+    raw_ask = plan.get("ask") if isinstance(plan.get("ask"), list) else []
+    for pick in raw_ask:
+        if not isinstance(pick, dict):
+            continue
+        try:
+            number = int(pick.get("item") or 1)
+        except (TypeError, ValueError):
+            number = 1
+        number = min(max(1, number), len(session.lines))
+        label = re.split(r"\s+(?:and|or)\s+|[/,;(]", str(pick.get("label") or ""))[0].strip().rstrip("?.")
+        label = _probe_key_words(label)
+        if not label or len(label.split()) > 5:
+            continue
+        if _PROBE_SKIP_KEY.search(label):
+            continue
+        if all(_probe_key_words(other) != label for other in lanes[number]):
+            lanes[number].append(label)
+    for number in lanes:
+        for key in lane_keys_v0(session, number, table):
+            if all(_probe_key_words(key) != _probe_key_words(other) for other in lanes[number]):
+                lanes[number].append(key)
+        head = [x for x in lanes[number] if not _PROBE_CATCHALL.search(_probe_key_words(x))]
+        tail = [x for x in lanes[number] if _PROBE_CATCHALL.search(_probe_key_words(x))]
+        lanes[number] = (head + tail)[: max(1, limit)]
+    return lanes
+
+
+class ShopperProbe:
+    """At most two shopper messages: plan attribute lanes, ask one property, hear answers."""
+
+    def __init__(self, session: "Session") -> None:
+        self.session = session
+        self.planned = False
+        self.lanes: dict[int, list[str]] = {}
+        self.used: dict[int, set[str]] = {}
+        self.pending: tuple[int, str, str] | None = None  # line number, property, question text
+        self.crowded_retry = False
+
+    def message_cap(self) -> int:
+        try:
+            cap = int((self.session.plan or {}).get("message_cap") or 0)
+        except (TypeError, ValueError):
+            cap = 0
+        return max(0, min(2, cap, int(self.session.ask_target or 0) or 2))
+
+    def opened_pages(self) -> int:
+        return sum(
+            1
+            for line in self.session.lines
+            for prod in line.pool.values()
+            if prod.opened and prod.nested
+        )
+
+    def ready(self) -> bool:
+        session = self.session
+        if session.ask_tool is None or session._time_low() or session.endgame:
+            return False
+        if session.asks_sent >= self.message_cap():
+            return False
+        if not session.lines:
+            return False
+        opened = self.opened_pages()
+        need = 3 * len(session.lines)
+        if opened >= need:
+            return True
+        share = max(4, session.max_steps // 3)
+        return session.step >= share and opened >= max(1, len(session.lines))
+
+    def ensure_lanes(self) -> None:
+        if self.planned:
+            return
+        self.planned = True
+        remain = max(0, self.message_cap() - self.session.asks_sent)
+        if remain <= 0:
+            self.lanes = {}
+            return
+        self.lanes = plan_probe_lanes(self.session, max(1, remain))
+        self.used = {n: set() for n in self.lanes}
+
+    def _samples(self, number: int, label: str) -> list[str]:
+        want = _probe_key_words(label)
+        settled = " ".join(self.session.lines[number - 1].musts).lower()
+        for _cat, name, _n, values in key_table_v0(self.session):
+            if _probe_key_words(name) == want:
+                return [v for v in values if v and v not in settled and len(v) <= 30][:2]
+        return []
+
+    def _question_text(self, number: int, label: str) -> str | None:
+        line = self.session.lines[number - 1]
+        product = product_phrase(line.label, self.session.query) or line.label
+        if not product:
+            return None
+        samples = self._samples(number, label)
+        if samples and len(samples) >= 2:
+            text = f"What {label} would you like for the {product}, for example {samples[0]} or {samples[1]}?"
+        else:
+            text = f"What {label} would you like for the {product}?"
+        clipped = clip_text(shopper_text(text), self.session.ask_param)
+        return clipped or None
+
+    def next_intent(self, line: "Line") -> dict[str, Any] | None:
+        # GRAFT:SHOPPER_PROBE
+        if not self.ready():
+            return None
+        if line.open_at < len(line.opens) or not line.paging_done:
+            return None
+        self.ensure_lanes()
+        try:
+            number = self.session.lines.index(line) + 1
+        except ValueError:
+            return None
+        for label in list(self.lanes.get(number) or []):
+            mark = _probe_key_words(label)
+            if mark in self.used.get(number, set()):
+                continue
+            if any(_probe_key_words(split_constraint(t)[0] or t) == mark for t in line.told):
+                self.used.setdefault(number, set()).add(mark)
+                continue
+            text = self._question_text(number, label)
+            if not text:
+                self.used.setdefault(number, set()).add(mark)
+                continue
+            self.used.setdefault(number, set()).add(mark)
+            self.pending = (number, label, text)
+            self.session.question_props[_probe_key_words(label) or "probe"] = (
+                self.session.question_props.get(_probe_key_words(label) or "probe", 0) + 1
+            )
+            return {
+                "op": "ask",
+                "tool": self.session.ask_tool.name,
+                "text": text,
+                "line": line,
+                "probe": True,
+                "probe_label": label,
+            }
+        # Fall through: try another line's lane when this line is exhausted.
+        for other_n, labels in self.lanes.items():
+            if other_n == number:
+                continue
+            other = self.session.lines[other_n - 1]
+            if other.open_at < len(other.opens) or not other.paging_done:
+                continue
+            for label in labels:
+                mark = _probe_key_words(label)
+                if mark in self.used.get(other_n, set()):
+                    continue
+                text = self._question_text(other_n, label)
+                if not text:
+                    continue
+                self.used.setdefault(other_n, set()).add(mark)
+                self.pending = (other_n, label, text)
+                return {
+                    "op": "ask",
+                    "tool": self.session.ask_tool.name,
+                    "text": text,
+                    "line": other,
+                    "probe": True,
+                    "probe_label": label,
+                }
+        return None
+
+    def absorb(self, line: "Line", obs: Any) -> bool:
+        """Hear a probe reply into told/musts. True when this reply belonged to the probe."""
+
+        pending = self.pending
+        self.pending = None
+        if pending is None:
+            return False
+        number, label, question = pending
+        if number < 1 or number > len(self.session.lines):
+            return True
+        target = self.session.lines[number - 1]
+        reply = longest_string(obs)
+        if not reply:
+            return True
+        heard = self._hear([(number, question, reply)])
+        self._apply_heard(heard, fallback_line=target, fallback_label=label, reply=reply)
+        return True
+
+    def _hear(self, sent: list[tuple[int, str, str]]) -> dict[str, Any]:
+        session = self.session
+        if session._capped() or not sent:
+            return {}
+        items = "\n".join(f"item {n}: {line.label}" for n, line in enumerate(session.lines, 1))
+        block = "\n".join(
+            f"{i}. (about item {n}) Q: {q}\nA: {a}" for i, (n, q, a) in enumerate(sent, 1)
+        )
+        prompt = (
+            f"{PROBE_HEAR_CONTRACT}\n\nITEMS:\n{items}\n\nQUESTIONS AND ANSWERS:\n{block}"
+        )
+        data = session._complete(
+            "probe_hear",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        parsed = parse_json_blob((message_of(data).get("content") if data else "") or "")
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _apply_heard(
+        self,
+        heard: dict[str, Any],
+        *,
+        fallback_line: "Line",
+        fallback_label: str,
+        reply: str,
+    ) -> None:
+        session = self.session
+        grew = False
+        needs = heard.get("needs") if isinstance(heard.get("needs"), list) else []
+        for entry in needs:
+            if not isinstance(entry, dict):
+                continue
+            raw_need = str(entry.get("need") or "").strip()
+            if not raw_need:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            if number < 1 or number > len(session.lines):
+                line = fallback_line
+            else:
+                line = session.lines[number - 1]
+            origin = "cross_listing" if entry.get("points") is True else "shopper_turn"
+            if raw_need not in line.told:
+                line.told.append(raw_need)
+            line.need_origin[raw_need] = origin
+            if raw_need not in line.musts and raw_need not in line.dropped:
+                line.musts.append(raw_need)
+            if raw_need not in line.hard_musts and origin == "shopper_turn":
+                line.hard_musts.append(raw_need)
+            grew = True
+        for entry in heard.get("drop") if isinstance(heard.get("drop"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            prop = str(entry.get("property") or "").strip()
+            if not prop:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            line = session.lines[number - 1] if 1 <= number <= len(session.lines) else fallback_line
+            gone = prop.split(":", 1)[0].strip().lower()
+            hit = [
+                m
+                for m in list(line.musts) + list(line.told) + list(line.hard_musts)
+                if _probe_key_words(split_constraint(m)[0] or m) == _probe_key_words(gone)
+            ]
+            for m in hit:
+                line.dropped.add(m)
+            if hit:
+                line.musts = [m for m in line.musts if m not in line.dropped]
+                line.hard_musts = [m for m in line.hard_musts if m not in line.dropped]
+                grew = True
+        for entry in heard.get("free") if isinstance(heard.get("free"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            prop = str(entry.get("property") or "").strip()
+            if not prop:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            line = session.lines[number - 1] if 1 <= number <= len(session.lines) else fallback_line
+            gone = prop.split(":", 1)[0].strip().lower()
+            loose = [
+                m
+                for m in list(line.musts)
+                if m not in line.dropped and _probe_key_words(split_constraint(m)[0] or m) == _probe_key_words(gone)
+            ]
+            for m in loose:
+                line.dropped.add(m)
+            if loose:
+                line.musts = [m for m in line.musts if m not in line.dropped]
+                grew = True
+        crowded = bool(heard.get("crowded"))
+        if not needs and not crowded and reply and not reply_relaxes(reply):
+            # Lightweight fallback when the hear model is silent but the answer is usable.
+            value = reply.strip()
+            if 1 <= len(value.split()) <= 8 and not fallback_dont_care(value):
+                need = f"{fallback_label}: {value[:80]}"
+                if need not in fallback_line.told:
+                    fallback_line.told.append(need)
+                fallback_line.need_origin[need] = "shopper_turn"
+                if need not in fallback_line.musts:
+                    fallback_line.musts.append(need)
+                if need not in fallback_line.hard_musts:
+                    fallback_line.hard_musts.append(need)
+                grew = True
+        if crowded and not self.crowded_retry and session.asks_sent < self.message_cap():
+            self.crowded_retry = True
+            # Allow one more single-property ask within the hard cap.
+            for line in session.lines:
+                line.asked = False
+        if grew:
+            session.plan_version = int(getattr(session, "plan_version", 0) or 0) + 1
+            for line in session.lines:
+                if line.told:
+                    line.chosen = None
+                    line.decide = None
+                    line.decide_done = False
+                    line.decide_fallback = False
+                    line.row_sniff.clear()
+                    if getattr(line, "_row_sniff_key", None) is not None:
+                        line._row_sniff_key = None  # type: ignore[attr-defined]
+                    # May re-search with the new shopper values.
+                    if session._advance_phrasing(line):
+                        line.paging_done = False
+                        line.exhausted = False
 
 
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
@@ -4668,6 +5168,12 @@ class Session:
         self.open_mark: set[str] = set()
         self.row_sniffs = 0
         self.pages_primed = 0
+        self.basket_reviews = 0
+        self.refuse_sweeps = 0
+        self.set_asides = 0
+        self.better_switches = 0
+        self.plan_version = 0
+        self.shopper_probe = ShopperProbe(self)
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4876,6 +5382,11 @@ class Session:
                     "decide_ok": len(self.decide_ok),
                     "row_sniffs": self.row_sniffs,
                     "pages_primed": self.pages_primed,
+                    "basket_reviews": self.basket_reviews,
+                    "refuse_sweeps": self.refuse_sweeps,
+                    "set_asides": self.set_asides,
+                    "better_switches": self.better_switches,
+                    "asks_sent": self.asks_sent,
                 },
             )
         except Exception:
@@ -5402,9 +5913,11 @@ class Session:
         self._attach_requirements()
         cap = self.plan["message_cap"]
         if self.ask_tool and cap > 0 and self.lines:
-            self.ask_target = min(cap, 3, max(1, len(self.lines)))
+            # GRAFT:SHOPPER_PROBE — hard cap of two shopper messages.
+            self.ask_target = min(2, cap, max(1, len(self.lines)))
         else:
             self.ask_target = 0
+        self.shopper_probe = ShopperProbe(self)
     def _line_text(self, line: Line) -> str:
         """The request sentences that talk about this line. A lone line takes the whole request."""
 
@@ -5644,13 +6157,18 @@ class Session:
                 ids = line.compares[0]
                 return {"op": "compare", "tool": self.compare_tool.name, "ids": ids, "line": line}
             self._ensure_decided(line)
+            # GRAFT:SHOPPER_PROBE — interview lanes (Part C worker)
+            probe_intent = self.shopper_probe.next_intent(line)
+            if probe_intent is not None:
+                return probe_intent
             if (
                 line.decide
                 and line.decide.get("action") == "ask"
                 and self.ask_tool
                 and not line.asked
                 and not self._time_low()
-                and self.asks_sent < 1
+                and self.asks_sent < self.ask_target
+                and self.asks_sent < 2
             ):
                 question = self._decide_question(line)
                 if question:
@@ -5660,7 +6178,6 @@ class Session:
                     line.decide = self._buy_from_prod(line, best, "ask skipped")
                     self.decide_ok.add(best.id)
             if self._should_ask(line):
-                # GRAFT:SHOPPER_PROBE — interview lanes (Part C worker)
                 question = self._question(line)
                 if question:
                     return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
@@ -7565,7 +8082,8 @@ class Session:
             cap = int(self.plan.get("message_cap") or 0)
         except (TypeError, ValueError):
             cap = 0
-        if self.asks_sent >= max(0, min(2, cap)):
+        # Do not spend probe budget here beyond the shared ≤2 ask hard cap.
+        if self.asks_sent >= max(0, min(2, cap, int(self.ask_target or 0) or 2)):
             return None
         prod = self._closest_stocked(line)
         if prod is None:
@@ -8656,6 +9174,14 @@ class Session:
             line.chosen = None
 
     def _note_reply(self, line: Line, obs: Any) -> None:
+        # GRAFT:SHOPPER_PROBE — hear path for planned interview turns.
+        if self.shopper_probe.pending is not None and self.shopper_probe.absorb(line, obs):
+            line.asked = True
+            line.chosen = None
+            line.decide = None
+            line.decide_done = False
+            line.decide_fallback = False
+            return
         reply = longest_string(obs)
         if reply and reply_relaxes(reply):
             self._relax_asked(line)
@@ -8668,6 +9194,9 @@ class Session:
                     line.musts.append(opt)
                 if opt not in line.hard_musts:
                     line.hard_musts.append(opt)
+                if opt not in line.told:
+                    line.told.append(opt)
+                line.need_origin[opt] = "shopper_turn"
             line.chosen = None
             line.asked = True
             return
@@ -8697,11 +9226,11 @@ class Session:
             and self._reply_unusable(line, reply)
         ):
             refused = True
-        if refused and not line.reasked and self.asks_sent < self.plan["message_cap"]:
+        if refused and not line.reasked and self.asks_sent < min(2, int(self.plan.get("message_cap") or 0)):
             line.reasked = True
             line.asked = False
             line.ask_style = "single"
-            self.ask_target = min(self.plan["message_cap"], self.ask_target + 1)
+            self.ask_target = min(2, int(self.plan.get("message_cap") or 0), self.ask_target + 1)
             return
         if judged.get("dont_care") or (reply and reply_relaxes(reply) and not judged.get("keep_ids")):
             self._relax_asked(line)
