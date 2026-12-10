@@ -161,6 +161,93 @@ _INTENT_RE = re.compile(
     r"\b(?:i|we)\s+(?:need|want)\b|"
     r"\b(?:need|want)\b)"
 )
+_PRODUCT_INTENT = re.compile(
+    r"(?i)\b(?:(?:looking|searching|shopping)\s+for|in\s+the\s+market\s+for|"
+    r"(?:i'm|im|i\s+am)\s+after|"
+    r"(?:i'?d|we'?d|i\s+would|we\s+would)\s+(?:really\s+|just\s+)?(?:like|love)|"
+    r"(?:need|needs|needed|want|wants|wanted|wanting|get|getting|grab|buy|buying|order|ordering|"
+    r"purchase|purchasing|find|finding|bring|fetch|replace|replacing|pick\s+up|picking\s+up))\b"
+)
+_STRONG_INTENT = re.compile(r"(?i)\b(?:looking|searching|shopping)\s+for\b|\bin\s+the\s+market\s+for\b")
+
+# Words that name a slot of a record, never the item itself.
+_ATTR_SLOT_WORDS = frozenset(
+    """
+    voltage amperage wattage material fabric style occasion range color colour size finish brand type kind
+    input output pattern length width height depth capacity speed rating feature features option
+    options texture shape design level grade condition warranty season gender age resolution frequency
+    version edition generation variant sort fit
+    """.split()
+)
+# Slot names that are followed by a value, so a phrase that opens with one is a value and not an item.
+_VALUE_SLOTS = frozenset(
+    """
+    brand color colour size material finish style type kind voltage amperage wattage pattern fabric occasion
+    season gender
+    """.split()
+)
+# Parts and settings that are fine inside a phrase but are not a thing to buy on their own.
+_PART_WORDS = frozenset(
+    """
+    screen display toe heel sole sleeve sleeves neckline closure lining power cross formal casual
+    evening night morning noon midday midnight dawn dusk daily everyday set sets piece pieces
+    """.split()
+)
+_SETTING_WORDS = frozenset(
+    """
+    event events party wedding birthday anniversary holiday holidays vacation trip gift gifts
+    graduation funeral dinner lunch breakfast reunion interview mom mum mother dad father wife husband sister
+    brother son daughter friend boyfriend girlfriend kid kids child children baby grandma grandpa uncle aunt
+    cousin niece nephew colleague boss coworker teacher team man woman men women boy girl people guy
+    """.split()
+)
+_FILLER_WORDS = frozenset(
+    """
+    actually basically literally honestly totally really just like got gotten half play playing up down okay ok
+    well hey hi hello anyway kinda sorta pretty gonna gotta wanna lemme gimme thanks thank thx pls plz yeah yep
+    nope um umm uh uhh hmm sure maybe guess think thing things stuff something someone anyone somebody anything
+    whatever whichever plainly plain answer answers reply replies tell told say said ask asked know see look
+    looks looking mine yours ours own lot lots bit little kinda give make take try trying check help buy bought
+    order ordered find found bring fetch grab pick replace replacing getting get need needs needed want wants
+    wanted wanting purchase purchasing sorts sort ones one thought wondering wonder hoping hope please sorry
+    guys guy folks anybody everybody so too quite sometimes often soon later now new used ca wo sha ain re ve ll love loved loving loves likes enjoy enjoys she he they them him hers theirs
+    himself herself themselves myself yourself ourselves ourselves
+    """.split()
+)
+_VAGUE_ADJ = frozenset(
+    """
+    nice good great decent best better cheap cheapest affordable quality perfect right proper lovely sweet cool
+    awesome amazing solid reliable simple basic standard regular normal typical usual random certain particular
+    specific other another different same similar old older oldest
+    """.split()
+)
+_PREP_WORDS = frozenset(
+    """
+    for with in on at from by about around within per as into onto during after before without including
+    his her their our my your its
+    """.split()
+)
+_PHRASE_JOIN = frozenset({"of"})
+_ARTICLES = frozenset({"a", "an", "the", "some"})
+_CATEGORY_OF = {
+    "dress": "clothing", "skirt": "clothing", "blazer": "clothing", "jacket": "clothing", "coat": "clothing",
+    "shirt": "clothing", "blouse": "clothing", "sweater": "clothing", "hoodie": "clothing", "pants": "clothing",
+    "trousers": "clothing", "jeans": "clothing", "shorts": "clothing", "leggings": "clothing", "suit": "clothing",
+    "vest": "clothing", "cardigan": "clothing",
+    "shoe": "footwear", "shoes": "footwear", "sneaker": "footwear", "sneakers": "footwear", "boot": "footwear",
+    "boots": "footwear", "sandal": "footwear", "sandals": "footwear", "loafer": "footwear", "loafers": "footwear",
+    "slipper": "footwear", "slippers": "footwear",
+    "laptop": "computer", "desktop": "computer", "notebook": "computer", "cpu": "computer", "processor": "computer",
+    "monitor": "computer", "keyboard": "computer", "mouse": "computer", "supply": "electronics",
+    "charger": "electronics", "adapter": "electronics", "cable": "electronics", "speaker": "electronics",
+    "headphones": "electronics", "earbuds": "electronics", "camera": "electronics", "tablet": "electronics",
+    "phone": "electronics",
+    "rice": "food", "pasta": "food", "flour": "food", "sugar": "food", "coffee": "beverage", "tea": "beverage",
+    "mug": "kitchenware", "pan": "cookware", "pot": "cookware", "skillet": "cookware", "blender": "appliance",
+    "toaster": "appliance", "kettle": "appliance", "mixer": "appliance",
+    "chair": "furniture", "table": "furniture", "desk": "furniture", "sofa": "furniture", "shelf": "furniture",
+    "lamp": "lighting", "drill": "hardware", "hammer": "hardware", "wrench": "hardware", "saw": "hardware",
+}
 
 _GUIDE_BRIEF = (
     "Plan one shopping episode. Reply with one JSON object and no other text. "
@@ -188,12 +275,16 @@ _GUIDE_ROLES = (
     "other means a grouping copied from earlier rows."
 )
 _GUIDE_EXTRACT = (
-    "Read the shopper request and reply with one JSON object and no other text. "
-    "item is the product only, two to five words. "
-    "attributes is a list of short phrases that describe that product. "
+    "Read the request and reply with one JSON object and no other text. "
+    "product is the item to buy as a short noun phrase of two to four words, "
+    "what you would type into a store's text box. "
+    "It names the thing itself, never an attribute name such as voltage, material, style, occasion, "
+    "range, color, size, finish, brand, type, input, or output. "
+    "key_attrs is a list of at most two stated values that narrow the wording, never attribute names. "
     "quantity is an integer. "
     "budget is null or an integer amount in the minor unit used by the request. "
-    "Leave instructions, stock rules, and money wording out of item and attributes. "
+    "Leave instructions, stock rules, and money wording out of product and key_attrs. "
+    "category is one broader common word for the product, or null. "
     "also is one other common word for that same product, or null. "
     "Do not invent identifiers."
 )
@@ -402,6 +493,7 @@ class Line:
         self.prefs: list[str] = []
         self.hard_musts: list[str] = []
         self.synonym = ""
+        self.category = ""
         self.slot_cache: tuple[Any, dict[str, list[list[str]]]] | None = None
         self.vocab_cache: tuple[Any, set[str]] | None = None
         self.full_cache: tuple[Any, bool] | None = None
@@ -2440,14 +2532,18 @@ def product_noun(text: str) -> str:
     return words[-1] if words else ""
 
 
-def phrase_anchored(phrase: str, anchor: str, synonym: str | None = None) -> bool:
-    """A later query keeps the product noun, unless it is the one supplied alternate."""
+def phrase_anchored(phrase: str, anchor: str, synonym: str | None = None, category: str = "") -> bool:
+    """A later query keeps the product noun, unless it is the one supplied alternate or the broader category word."""
 
     noun = product_noun(anchor)
     if not noun:
         return bool(content_words(phrase))
     alt = " ".join(content_words(synonym or ""))
-    if alt and " ".join(content_words(phrase)) == alt:
+    spoken = " ".join(content_words(phrase))
+    if alt and spoken == alt:
+        return True
+    wider = " ".join(content_words(category or "")) or category_of(noun)
+    if wider and spoken == wider:
         return True
     return same_word(noun, tokens(phrase))
 
@@ -2539,48 +2635,47 @@ def query_options(
     phrase: str,
     attributes: list[str] | None = None,
     synonym: str | None = None,
+    category: str = "",
 ) -> list[str]:
-    """Up to three wordings: noun plus one attribute, the noun, then one supplied alternate."""
+    """Wordings in the order they are tried: the product with one stated value, the product,
+    its head noun, one supplied alternate, then a broader category word. Every wording keeps
+    an item noun, and a slot name or lone modifier is never a wording."""
 
-    words = [word for word in content_words(phrase) if word not in _PROCESS_WORDS]
+    words = [word for word in content_words(phrase) if word not in _PROCESS_WORDS][:5]
     if not words:
         return []
     noun = words[-1]
+    if not query_ok(noun):
+        return []
     options: list[str] = []
 
-    def add(parts: list[str]) -> None:
-        cleaned = [word for word in parts if word]
-        if not cleaned or not same_word(noun, tokens(" ".join(cleaned))):
-            return
-        text = " ".join(cleaned[:5])
-        if phrase_ok(text) and text not in options:
+    def add(text: str) -> None:
+        text = " ".join(text.split())
+        if text and text not in options and phrase_ok(text) and query_ok(text):
             options.append(text)
 
-    for attr in (attributes or [])[:1]:
-        extra = [word for word in content_words(attr) if word not in _PROCESS_WORDS][:1]
-        if extra:
-            add(extra + [noun])
+    values: list[str] = []
+    for attr in (attributes or [])[:2]:
+        if re.match(r"(?i)\s*(?:no|not|without|none)\b", str(attr)):
+            continue
+        picked = [
+            word
+            for word in content_words(attr)
+            if word not in _PROCESS_WORDS and word not in words and word not in _ATTR_SLOT_WORDS and word not in _RUN_CUT
+        ][:2]
+        if picked:
+            values = picked
+            break
+    if values and len(words) + len(values) <= 6:
+        add(" ".join(values + words))
+    add(" ".join(words))
     if len(words) >= 2:
-        add(words[-2:])
-    add([noun])
-    alt = " ".join(content_words(synonym or ""))
-    bare = noun if phrase_ok(noun) else ""
-    if phrase_ok(alt) and alt not in options:
-        if len(options) >= 2 and bare:
-            first = options[0]
-            trimmed = [first]
-            if bare not in trimmed:
-                trimmed.append(bare)
-            if alt not in trimmed:
-                trimmed.append(alt)
-            options = trimmed
-        else:
-            options.append(alt)
-    elif bare and bare not in options:
-        options.append(bare)
-    if bare and bare not in options:
-        options = [options[0], bare] if options else [bare]
-    return options[:3]
+        add(noun)
+    add(" ".join(content_words(synonym or "")[:3]))
+    wider = " ".join(content_words(category or "")[:2]) or category_of(noun)
+    if wider and wider != noun:
+        add(wider)
+    return options[:5]
 
 
 def follow_up_query(
@@ -2588,10 +2683,12 @@ def follow_up_query(
     tried: list[str],
     attributes: list[str] | None = None,
     synonym: str | None = None,
+    category: str = "",
 ) -> str | None:
-    """The next wording of the same product. The product noun stays, unless this is the supplied alternate."""
+    """The next wording of the same product. The product noun stays, unless this is the supplied alternate
+    or the broader category word."""
 
-    for option in query_options(phrase, attributes, synonym):
+    for option in query_options(phrase, attributes, synonym, category):
         if option not in tried:
             return option
     return None
@@ -2743,9 +2840,261 @@ def list_items(text: str) -> list[tuple[str, int]]:
     return found if re.search(r"\b(?:get\s+me|order|buy|add|i'?d\s+like|looking\s+for|i\s+need|i\s+want)\s+\d", raw, re.I) else []
 
 
-def fallback_extract(query: str) -> dict[str, Any]:
-    """Product phrase from an intent sentence, skipping chit-chat and process lines."""
+_RUN_CUT = (
+    _FUNCTION_WORDS
+    | _NOISE
+    | _STORY_WORDS
+    | _PROCESS_WORDS
+    | _MESSAGE_WORDS
+    | _FILLER_WORDS
+    | _PREP_WORDS
+)
+_EDGE_SLOTS = _ATTR_SLOT_WORDS | _SETTING_WORDS
 
+
+def _singular(word: str) -> str:
+    if len(word) > 4 and word.endswith("ies"):
+        return word[:-3] + "y"
+    if len(word) > 3 and word.endswith("es") and word[-3] in "sxz":
+        return word[:-2]
+    if len(word) > 3 and word.endswith("s") and not word.endswith("ss"):
+        return word[:-1]
+    return word
+
+
+def category_of(noun: str) -> str:
+    """A broader common word for a head noun, or an empty string."""
+
+    low = str(noun or "").lower()
+    return _CATEGORY_OF.get(low) or _CATEGORY_OF.get(_singular(low)) or ""
+
+
+def _plain_word(raw: str) -> str:
+    low = raw.lower()
+    return "" if len(low) < 2 or any(ch.isdigit() for ch in low) else low
+
+
+def _spoken_clean(text: str) -> str:
+    cleaned = re.sub(r"(?i)n't\b", " not", str(text or ""))
+    return re.sub(r"(?i)'(?:s|re|ve|ll|d|m)\b", " ", cleaned)
+
+
+def _trim_product(kept: list[str]) -> list[str]:
+    """Drop everything up to a slot word inside the phrase. A value slot that opens the phrase is followed by a
+    value, so the phrase is refused, and so is one that ends on a slot word."""
+
+    kept = list(kept)
+    while kept and kept[-1] in _PHRASE_JOIN:
+        kept.pop()
+    while len(kept) >= 2 and len(kept[-1]) >= 5 and kept[-1].endswith("ed"):
+        kept.pop()
+    for index in range(len(kept) - 2, -1, -1):
+        if kept[index] in _ATTR_SLOT_WORDS:
+            if index > 0:
+                kept = kept[index + 1 :]
+            elif kept[0] in _VALUE_SLOTS:
+                kept = []
+            break
+    while kept and kept[0] in _PHRASE_JOIN:
+        kept.pop(0)
+    return kept
+
+
+def product_phrase(text: Any, request: str = "", loose: bool = False) -> str:
+    """A short item noun phrase from loose words, or an empty string when the words are not one."""
+
+    if not isinstance(text, str) or not text.strip():
+        return ""
+    heard = tokens(request) if request else set()
+    for clause in re.split(r"[,;:()\n]", _spoken_clean(text)):
+        words = [word for word in (_plain_word(raw) for raw in _WORD.findall(clause)) if word]
+        while words and (words[0] in _RUN_CUT or words[0] in _VAGUE_ADJ or words[0] in _QTY_WORDS or words[0].endswith("ly")):
+            words.pop(0)
+        kept: list[str] = []
+        for word in words:
+            if word in _PHRASE_JOIN:
+                if kept:
+                    kept.append(word)
+                continue
+            if word in _RUN_CUT:
+                break
+            kept.append(word)
+        kept = _trim_product(kept)
+        if not kept:
+            continue
+        kept = kept[-4:]
+        head = kept[-1]
+        if head in _EDGE_SLOTS or head in _RUN_CUT:
+            continue
+        if not loose and all(word in _PART_WORDS or word in _EDGE_SLOTS for word in kept):
+            continue
+        if heard and not any(same_word(word, heard) for word in kept):
+            continue
+        return " ".join(kept)
+    return ""
+
+
+def query_ok(text: str) -> bool:
+    """False for a wording whose last word is a slot name or a setting."""
+
+    parts = [word for word in content_words(text) if word not in _PROCESS_WORDS]
+    if not parts:
+        return False
+    head = parts[-1]
+    return head not in _EDGE_SLOTS and head not in _RUN_CUT
+
+
+def _product_runs(text: str) -> list[tuple[list[str], bool, bool]]:
+    """Runs of item-like words in reading order. The first flag marks a run that follows a preposition
+    or possessive, the second a run that follows an article."""
+
+    runs: list[tuple[list[str], bool, bool]] = []
+    for clause in re.split(r"[,;:()!?]|\s[-\u2013\u2014]+\s|\.(?=\s|$)", _spoken_clean(text)):
+        after_prep = False
+        article = False
+        flagged = False
+        introduced = False
+        current: list[str] = []
+        for raw in _WORD.findall(clause):
+            low = raw.lower()
+            if low == "a":
+                if current:
+                    runs.append((current, flagged, introduced))
+                    current = []
+                article = True
+                continue
+            if len(low) < 2 or any(ch.isdigit() for ch in low) or low in _QTY_WORDS:
+                continue
+            if low in _PHRASE_JOIN:
+                if current:
+                    current.append(low)
+                continue
+            if low in _RUN_CUT:
+                if current:
+                    runs.append((current, flagged, introduced))
+                    current = []
+                article = low in _ARTICLES
+                if low in _PREP_WORDS:
+                    after_prep = True
+                continue
+            if not current and (low in _VAGUE_ADJ or low.endswith("ly")):
+                continue
+            if not current:
+                flagged = after_prep
+                introduced = article
+                article = False
+            current.append(low)
+        if current:
+            runs.append((current, flagged, introduced))
+    return runs
+
+
+def request_product(request: str) -> str:
+    """The item named in a chatty request: the first item-like run that is not a slot name, setting, or filler.
+    A run that follows an article is preferred, then a multi-word run, then a lone word.
+    A run that follows a preposition is the last resort in each group."""
+
+    strong: list[str] = []
+    weak: list[str] = []
+    rest: list[str] = []
+    for sentence in _sentence_parts(request):
+        if _processish(sentence):
+            continue
+        found = None
+        for match in _PRODUCT_INTENT.finditer(sentence):
+            if not _negated(sentence, match.start()):
+                found = match
+                break
+        if found is None:
+            rest.append(sentence)
+            continue
+        tail = sentence[found.end() :]
+        if _STRONG_INTENT.search(sentence):
+            strong.append(tail)
+        else:
+            weak.append(tail)
+    spoken = strong + weak
+    both = spoken + rest
+    stages = [
+        (spoken, True, "article"),
+        (spoken, True, "pair"),
+        (rest, True, "article"),
+        (rest, True, "pair"),
+        (both, False, "article"),
+        (both, False, "pair"),
+        (spoken, True, "lone"),
+        (rest, True, "lone"),
+        (both, False, "lone"),
+    ]
+    for texts, strict, mode in stages:
+        for text in texts:
+            for run, flagged, introduced in _product_runs(text):
+                if strict and flagged:
+                    continue
+                if (mode == "article" and not introduced) or (mode == "pair" and len(run) < 2):
+                    continue
+                phrase = product_phrase(" ".join(run), request)
+                if phrase:
+                    return phrase
+    return ""
+
+
+def _stated_values(entries: Any, request: str, avoid: list[str]) -> list[str]:
+    """Up to two short values that the request itself states. Slot names and negations are dropped."""
+
+    if not isinstance(entries, list):
+        return []
+    heard = tokens(request)
+    found: list[str] = []
+    for entry in entries:
+        if not isinstance(entry, str):
+            continue
+        text = entry.split(":", 1)[1] if ":" in entry else entry
+        if re.match(r"(?i)\s*(?:no|not|without|none|never)\b", text):
+            continue
+        parts = [
+            word
+            for word in (w.lower() for w in _WORD.findall(_spoken_clean(text)))
+            if word not in _RUN_CUT and word not in _ATTR_SLOT_WORDS and word not in avoid
+        ][:2]
+        if not parts or not all(same_word(word, heard) or any(ch.isdigit() for ch in word) for word in parts):
+            continue
+        value = " ".join(parts)
+        if value not in found:
+            found.append(value)
+        if len(found) >= 2:
+            break
+    return found
+
+
+def fallback_extract(query: str) -> dict[str, Any]:
+    """Item phrase from the request, skipping chit-chat and process lines. Never a slot name or filler."""
+
+    text = str(query or "")
+    base = _fallback_extract(text)
+    lines = list(base.get("lines") or [])
+    counts = list(base.get("counts") or [1] * len(lines))
+    valid = [(product_phrase(phrase, text), count) for phrase, count in zip(lines, counts)]
+    valid = [(phrase, count) for phrase, count in valid if phrase]
+    if lines and valid:
+        base["lines"] = [phrase for phrase, _count in valid]
+        if "counts" in base:
+            base["counts"] = [count for _phrase, count in valid]
+            base["quantity"] = base["counts"][0]
+        product = valid[0][0]
+    else:
+        base["lines"] = []
+        base.pop("counts", None)
+        product = request_product(text) or product_phrase(base.get("item"), text)
+        base["anchored"] = bool(product)
+    base["item"] = product
+    base["product"] = product
+    base["key_attrs"] = []
+    base["category"] = category_of(product.split()[-1]) if product else ""
+    return base
+
+
+def _fallback_extract(query: str) -> dict[str, Any]:
     raw = str(query or "").strip()
     parts = [part.strip() for part in re.split(r"[\n;]+", raw) if part.strip()]
     if "\n" in raw and 2 <= len(parts) <= 5 and _intent_end(raw) is None:
@@ -2819,35 +3168,38 @@ def fallback_extract(query: str) -> dict[str, Any]:
     }
 
 
-def extract_reply_usable(content: str) -> bool:
+def _model_product(obj: Any, query: str) -> str:
+    if not isinstance(obj, dict):
+        return ""
+    for key in ("product", "item"):
+        value = obj.get(key)
+        if isinstance(value, str):
+            phrase = product_phrase(value, query)
+            if phrase:
+                return phrase
+    return ""
+
+
+def extract_reply_usable(content: str, query: str = "") -> bool:
     text = str(content or "").strip()
     if len(text) <= 12:
         return False
     parsed = parse_json_blob(text)
     if not isinstance(parsed, dict):
         return False
-    item = parsed.get("item")
-    if not isinstance(item, str):
-        return False
-    return phrase_ok(short_phrase(item, 5))
+    return bool(_model_product(parsed, query))
 
 
 def parse_extract(obj: Any, query: str) -> dict[str, Any]:
     base = fallback_extract(query)
     if not isinstance(obj, dict):
         return base
-    item = obj.get("item") if isinstance(obj.get("item"), str) else ""
-    item = short_phrase(item, 5)
-    if not phrase_ok(item):
-        item = ""
-    raw_attrs = obj.get("attributes") if isinstance(obj.get("attributes"), list) else []
-    attrs = []
-    for entry in raw_attrs:
-        if not isinstance(entry, str):
-            continue
-        phrase = short_phrase(entry, 2)
-        if phrase and phrase not in attrs and phrase_ok(phrase):
-            attrs.append(phrase)
+    product = _model_product(obj, query)
+    key_source = obj.get("key_attrs")
+    if not isinstance(key_source, list):
+        key_source = obj.get("attributes")
+    avoid = product.split() if product else str(base.get("product") or "").split()
+    attrs = _stated_values(key_source, query, avoid)
     qty = obj.get("quantity", obj.get("qty"))
     if isinstance(qty, bool) or not isinstance(qty, (int, float)):
         qty = base["quantity"]
@@ -2867,53 +3219,57 @@ def parse_extract(obj: Any, query: str) -> dict[str, Any]:
             budget = base_budget if isinstance(base_budget, int) and base_budget >= 50 else None
     also = obj.get("also") if isinstance(obj.get("also"), str) else ""
     also = short_phrase(also, 3)
-    if not phrase_ok(also):
+    if not phrase_ok(also) or not query_ok(also):
         also = ""
-    if not item and not attrs and not also:
-        return base
-    if not item:
-        item = base["item"]
-    if not phrase_ok(str(item)):
-        return base
+    category = obj.get("category") if isinstance(obj.get("category"), str) else ""
+    category = " ".join(content_words(category)[:2])
+    if not category or not query_ok(category) or category in (product, also):
+        category = ""
+    if not product:
+        result = dict(base)
+        result["key_attrs"] = attrs[:2] if result.get("product") else []
+        result["attributes"] = list(result["key_attrs"])
+        result["quantity"] = qty if not base.get("lines") else base["quantity"]
+        result["budget"] = budget
+        result["from_model"] = False
+        result["synonym"] = also if result.get("product") else ""
+        result["category"] = category or result.get("category") or ""
+        return result
     return {
-        "item": item,
-        "attributes": attrs[:4],
+        "item": product,
+        "product": product,
+        "key_attrs": attrs[:2],
+        "attributes": attrs[:2],
         "quantity": qty,
         "budget": budget,
         "lines": [],
-        "anchored": bool(base.get("anchored")),
+        "anchored": True,
         "from_model": True,
         "synonym": also,
+        "category": category or category_of(product.split()[-1]),
     }
 
 
-def build_queries(item: str, attributes: list[str], synonym: str | None = None) -> list[str]:
-    """Most specific wording first, then the noun, then one supplied alternate."""
+def build_queries(item: str, attributes: list[str], synonym: str | None = None, category: str = "") -> list[str]:
+    """Product with one stated value first, then the product, its head noun, one alternate, a broader word."""
 
     base = [word for word in content_words(item) if word not in _PROCESS_WORDS][:5]
-    phrase = _usable_phrase(base)
-    if not phrase_ok(phrase):
+    phrase = " ".join(base)
+    if not phrase_ok(phrase) or not query_ok(phrase):
         return []
-    return query_options(phrase, attributes, synonym)[:3]
+    return query_options(phrase, attributes, synonym, category)[:5]
 
 
 def _broader_phrase(text: str) -> str:
-    """A shorter wording of the same product, for a second search."""
+    """The next wider wording of the same item: its head noun, then a broader category word."""
 
     parts = [word for word in content_words(text) if word not in _PROCESS_WORDS]
-    if len(parts) >= 3:
-        short = " ".join(parts[-2:])
-        if phrase_ok(short) and short != " ".join(parts):
-            return short
-    if len(parts) >= 2:
-        head = parts[-1]
-        joined = " ".join(parts)
-        if phrase_ok(head) and head != joined:
-            return head
-        flipped = " ".join(reversed(parts[:4]))
-        if phrase_ok(flipped) and flipped != joined:
-            return flipped
-    return ""
+    if not parts:
+        return ""
+    head = parts[-1]
+    if len(parts) >= 2 and phrase_ok(head) and query_ok(head):
+        return head
+    return category_of(head)
 
 
 def mode_bias(value: str) -> str:
@@ -3200,18 +3556,30 @@ def fill_search(tool: Tool, intent: dict[str, Any]) -> dict[str, Any]:
 
 def default_plan(query: str) -> dict[str, Any]:
     extracted = fallback_extract(query)
-    lines = extracted["lines"] or build_queries(extracted["item"], [])
-    if not lines and phrase_ok(str(extracted.get("item") or "")):
-        lines = [str(extracted["item"])]
     items = []
     counts = extracted.get("counts") or []
-    for index, phrase in enumerate(lines):
+    if extracted["lines"]:
+        for index, phrase in enumerate(extracted["lines"]):
+            items.append(
+                {
+                    "label": phrase[:60] or "item",
+                    "musts": [],
+                    "qty": counts[index] if index < len(counts) else 1,
+                    "queries": [phrase],
+                    "product": phrase,
+                }
+            )
+    elif extracted.get("product"):
+        product = str(extracted["product"])
+        category = str(extracted.get("category") or "")
         items.append(
             {
-                "label": phrase[:60] or "item",
+                "label": product[:60],
                 "musts": [],
-                "qty": counts[index] if index < len(counts) and extracted["lines"] else 1,
-                "queries": [phrase],
+                "qty": 1,
+                "queries": build_queries(product, [], None, category) or [product],
+                "product": product,
+                "category": category,
             }
         )
     if not items:
@@ -3263,7 +3631,7 @@ def _wish_items(obj: dict[str, Any]) -> list[dict[str, Any]]:
     return items
 
 
-def parse_plan(obj: Any, query: str) -> dict[str, Any]:
+def parse_plan(obj: Any, query: str, product: str = "", trusted: bool = False) -> dict[str, Any]:
     if not isinstance(obj, dict):
         return default_plan(query)
     from_wishes = False
@@ -3337,8 +3705,12 @@ def parse_plan(obj: Any, query: str) -> dict[str, Any]:
     if isinstance(cap, bool) or not isinstance(cap, (int, float)):
         cap = 3
     if not from_wishes and len(items) == 1:
-        extracted_item = str(fallback_extract(query).get("item") or "")
         anchor_label = str(items[0].get("label") or "")
+        label_valid = bool(product_phrase(anchor_label, loose=True))
+        if trusted or not label_valid:
+            extracted_item = product or str(fallback_extract(query).get("item") or "")
+        else:
+            extracted_item = ""
         if product_noun(extracted_item) and not phrase_anchored(anchor_label, extracted_item, also):
             items[0]["label"] = extracted_item[:60]
             rebuilt = build_queries(extracted_item, [], also or None)
@@ -3350,10 +3722,18 @@ def parse_plan(obj: Any, query: str) -> dict[str, Any]:
         label = str(item.get("label") or "")
         syn = str(item.get("synonym") or "")
         raw_queries = item.get("queries") if isinstance(item.get("queries"), list) else []
-        kept = [query for query in raw_queries if isinstance(query, str) and phrase_anchored(query, label, syn)]
+        kept = [query for query in raw_queries if isinstance(query, str) and phrase_anchored(query, label, syn) and query_ok(query)]
         if not kept:
             kept = build_queries(label, [], syn or None) or [short_phrase(label, 4)]
-        item["queries"] = [query for query in kept if query][:4]
+        item["queries"] = [query for query in kept if query][:5]
+        clean = product_phrase(label, query)
+        if not clean:
+            for candidate in raw_queries:
+                clean = product_phrase(candidate, query) if isinstance(candidate, str) else ""
+                if clean:
+                    break
+        if clean:
+            item["product"] = clean
     pick = obj.get("pick")
     stock = obj.get("in_stock_only")
     return {
@@ -3731,6 +4111,7 @@ class Session:
         self.stalls = 0
         self.added_once = False
         self.extract: dict[str, Any] = fallback_extract(self.query)
+        self.timed_out: set[str] = set()
         self.attributes: list[str] = []
         self.switch_miss: set[str] = set()
         self.terminal_sent = False
@@ -4096,7 +4477,7 @@ class Session:
         if self._capped():
             self._enter_cap()
             return None
-        if not self.budget.allow(role) or time.monotonic() >= self.hard_stop:
+        if not self.budget.allow(role) or time.monotonic() >= self.hard_stop or role in self.timed_out:
             return None
         lanes = lanes or _LANE_ORDER.get(role, ("light",))
         if role == "judge" and not self.budget.used.get("judge"):
@@ -4104,7 +4485,10 @@ class Session:
         closing = role in ("final", "repair")
         for lane in lanes:
             client = CLIENTS[lane]
-            if not model_room(self._elapsed(), float(client.timeout), closing=closing or role == "fill" and self.endgame):
+            span = float(client.timeout)
+            if role == "final":
+                span *= max(1, int(getattr(client, "max_retries", 1) or 1))
+            if not model_room(self._elapsed(), span, closing=closing or role == "fill" and self.endgame):
                 continue
             body: dict[str, Any] = {
                 "model": MODELS[lane],
@@ -4117,11 +4501,21 @@ class Session:
                     body["tool_choice"] = {"type": "function", "function": {"name": force}}
                 else:
                     body["tool_choice"] = "auto"
-            data = client.post("/inference/chat/completions", json_data=body)
+            started = time.monotonic()
+            try:
+                data = client.post("/inference/chat/completions", json_data=body)
+            except Exception:
+                data = None
+            waited = time.monotonic() - started
             self.budget.hit(role)
             self.calls += 1
             if data:
                 return data
+            if role in ("judge", "final") and waited >= 0.8 * float(client.timeout):
+                # A slow reader is not asked again: the rule checks decide this step.
+                self.timed_out.add(role)
+                self.budget.used[role] = max(self.budget.used.get(role, 0), _ROLE_BUDGET.get(role, 1))
+                return None
             time.sleep(random.random() * 0.05)
         return None
 
@@ -4226,12 +4620,9 @@ class Session:
                 self.enum_meanings[(tool.name, param.name, str(free.pop(0)))] = "stop"
 
     def _ask_extract(self) -> None:
-        payload = {"task": "extract", "request": self.query}
-        messages = [
-            {"role": "system", "content": _GUIDE_EXTRACT},
-            {"role": "user", "content": json.dumps(payload)},
-        ]
+        payload: dict[str, Any] = {"task": "extract", "request": self.query}
         parsed = None
+        loose = None
         attempts = 0
         for lane in ("light", "heavy"):
             if attempts >= 2 or self._capped() or not self.budget.allow("extract"):
@@ -4239,40 +4630,72 @@ class Session:
             client = CLIENTS[lane]
             if not model_room(self._elapsed(), float(client.timeout), closing=False):
                 break
-            data = client.post(
-                "/inference/chat/completions",
-                json_data={"model": MODELS[lane], "messages": messages, "temperature": 0},
-            )
+            messages = [
+                {"role": "system", "content": _GUIDE_EXTRACT},
+                {"role": "user", "content": json.dumps(payload)},
+            ]
+            try:
+                data = client.post(
+                    "/inference/chat/completions",
+                    json_data={"model": MODELS[lane], "messages": messages, "temperature": 0},
+                )
+            except Exception:
+                data = None
             self.budget.hit("extract")
             self.calls += 1
             attempts += 1
             content = (message_of(data).get("content") if data else "") or ""
-            if not extract_reply_usable(content):
-                recovered = recover_cut_json(content)
-                if recovered is not None:
-                    parsed = recovered
+            blob = parse_json_blob(content) if content.strip() else None
+            if not isinstance(blob, dict):
+                blob = recover_cut_json(content)
+            if isinstance(blob, dict):
+                loose = blob
+                if _model_product(blob, self.query):
+                    parsed = blob
                     break
-                continue
-            parsed = parse_json_blob(content)
-            break
-        self.extract = parse_extract(parsed, self.query) if parsed is not None else fallback_extract(self.query)
+                rejected = blob.get("product") if isinstance(blob.get("product"), str) else blob.get("item")
+                payload = {
+                    "task": "extract",
+                    "request": self.query,
+                    "rejected": rejected if isinstance(rejected, str) else "",
+                    "note": "That product was not an item to buy. Reply again: product is the thing itself in two to four words, never an attribute name or a filler word.",
+                }
+            else:
+                payload = {
+                    "task": "extract",
+                    "request": self.query,
+                    "note": "The reply was not usable. Reply with one JSON object that has product and key_attrs.",
+                }
+        chosen = parsed if parsed is not None else loose
+        self.extract = parse_extract(chosen, self.query) if chosen is not None else fallback_extract(self.query)
 
     def _apply_extract(self) -> None:
-        if self.plan.get("from_model"):
-            return
         extracted = self.extract or fallback_extract(self.query)
-        self.attributes = list(extracted.get("attributes") or [])
-        queries = build_queries(extracted.get("item") or "", self.attributes, extracted.get("synonym"))
+        self.attributes = list(extracted.get("key_attrs") or extracted.get("attributes") or [])[:2]
+        product = str(extracted.get("product") or extracted.get("item") or "")
+        category = str(extracted.get("category") or "")
         items = self.plan.get("items") or []
-        if len(items) == 1 and queries:
-            items[0]["queries"] = queries
-            items[0]["label"] = (extracted.get("item") or queries[0])[:60]
-            if extracted.get("from_model") and extracted.get("quantity"):
-                items[0]["qty"] = max(1, min(10, int(extracted["quantity"])))
-        elif items:
+        if len(items) == 1 and product:
+            row = items[0]
+            label = str(row.get("label") or "")
+            keep_label = not extracted.get("from_model") and bool(product_phrase(label, loose=True))
+            if not keep_label:
+                queries = build_queries(product, self.attributes, extracted.get("synonym"), category)
+                if queries:
+                    row["queries"] = queries
+                    row["label"] = product[:60]
+                    row["product"] = product
+                    row["category"] = category
+                    if extracted.get("synonym"):
+                        row["synonym"] = extracted["synonym"]
+                    if extracted.get("from_model") and extracted.get("quantity") and not self.plan.get("from_model"):
+                        row["qty"] = max(1, min(10, int(extracted["quantity"])))
+            elif category:
+                row["category"] = category
+        elif items and not self.plan.get("from_model"):
             for row in items:
                 cleaned = [short_phrase(q, 5) for q in row.get("queries") or []]
-                cleaned = [q for q in cleaned if q]
+                cleaned = [q for q in cleaned if q and query_ok(q)]
                 if cleaned:
                     row["queries"] = cleaned
                     row["label"] = (row.get("label") or cleaned[0])[:60]
@@ -4362,13 +4785,21 @@ class Session:
         )
         raw_brief = (message_of(data).get("content") if data else "") or ""
         parsed = parse_json_blob(raw_brief)
-        self.plan = parse_plan(parsed, self.query)
+        self.plan = parse_plan(
+            parsed,
+            self.query,
+            str(self.extract.get("product") or ""),
+            bool(self.extract.get("from_model")),
+        )
 
     def _build_lines(self) -> None:
         self.lines = []
         for item in self.plan["items"]:
             line = Line(item["label"], item["musts"], item["qty"], item["queries"])
             line.synonym = str(item.get("synonym") or "")
+            line.category = str(item.get("category") or "")
+            if item.get("product"):
+                line.base_query = str(item["product"])
             line.hints = request_hints(self.query, self._core_word(line))
             self._ensure_second_phrasing(line)
             self._anchor_queries(line)
@@ -4495,9 +4926,16 @@ class Session:
         for line in self.lines:
             line.qty = max(1, min(line.qty, ceiling))
 
+    def _is_wider(self, line: Line, text: str) -> bool:
+        """True for the broad category word, which is only tried when nothing was found at all."""
+
+        core = self._core_word(line) or ""
+        wider = " ".join(content_words(line.category or "")) or category_of(core)
+        return bool(wider) and " ".join(content_words(text)) == wider and wider != core
+
     def _ensure_second_phrasing(self, line: Line) -> None:
         broader = _broader_phrase(line.base_query or line.label)
-        if not broader or broader in line.queries:
+        if not broader or broader in line.queries or self._is_wider(line, broader):
             return
         if line.queries:
             line.queries.insert(1, broader)
@@ -5049,16 +5487,16 @@ class Session:
     def _anchor_queries(self, line: Line) -> None:
         base = line.base_query or line.label
         synonym = line.synonym or ""
-        options = query_options(base, list(self.attributes)[:1], synonym or None)
+        options = query_options(base, list(self.attributes)[:1], synonym or None, line.category)
         merged: list[str] = []
-        for query in list(line.queries) + options:
-            if not query or query in merged:
+        for query in options + list(line.queries):
+            if not query or query in merged or not query_ok(query):
                 continue
-            if phrase_anchored(query, base, synonym):
+            if phrase_anchored(query, base, synonym, line.category):
                 merged.append(query)
-        if not merged and phrase_ok(base):
+        if not merged and phrase_ok(base) and query_ok(base):
             merged = [base]
-        line.queries = merged[:4]
+        line.queries = merged[:5]
         if line.queries:
             line.query = line.queries[0]
         if base and phrase_anchored(base, base, ""):
@@ -5203,6 +5641,8 @@ class Session:
             return False
         if self.endgame and not stopping:
             return False
+        if not product_phrase(line.label, self.query):
+            return False
         if line.asked or not line.paging_done or line.open_at < len(line.opens):
             return False
         try:
@@ -5221,13 +5661,20 @@ class Session:
             return True
         return False
 
-    def _option_values(self, line: Line) -> list[str]:
-        """Two concrete values from listings. The field name is not returned."""
+    def _acceptable(self, line: Line) -> list[Product]:
+        return [prod for prod in line.pool.values() if prod.stock is not False and self._can_take(prod, line)]
 
+    def _option_values(self, line: Line) -> list[str]:
+        """Two concrete values from records that would each be accepted. The field name is not returned."""
+
+        acceptable = self._acceptable(line)
+        if len(acceptable) < 2:
+            return []
         bags: dict[str, list[str]] = {}
-        use_nested = any(prod.nested for prod in line.pool.values())
+        use_nested = any(prod.nested for prod in acceptable)
         noun = set(content_words(line.label))
-        for prod in line.pool.values():
+        heard = tokens(self.query)
+        for prod in acceptable:
             if prod.anchor and not prod.from_search:
                 continue
             source = prod.nested if use_nested and prod.nested else prod.shorts
@@ -5240,6 +5687,9 @@ class Session:
                     continue
                 if set(content_words(value)) & noun and len(content_words(value)) <= 2:
                     continue
+                key_words = set(content_words(plain_key(key)))
+                if key_words and key_words <= heard:
+                    continue
                 bags.setdefault(key, [])
                 if value not in bags[key]:
                     bags[key].append(value)
@@ -5250,14 +5700,15 @@ class Session:
         return best[:2]
 
     def _question(self, line: Line) -> str | None:
+        product = product_phrase(line.label, self.query)
+        if not product:
+            return None
         options = [value for value in self._option_values(line) if value not in line.last_keys]
         if len(options) < 2:
             return None
         line.option_values = options[:2]
         line.last_keys.extend(options[:2])
-        bits = [word for word in content_words(line.label) if word not in _PROCESS_WORDS]
-        noun = bits[-1] if bits else "item"
-        text = shopper_text(f"For the {noun}, would you rather {options[0]} or {options[1]}?")
+        text = shopper_text(f"For the {product}, would you prefer {options[0]} or {options[1]}?")
         clipped = clip_text(text, self.ask_param)
         return clipped or None
 
@@ -5463,7 +5914,8 @@ class Session:
         return words[-1] if words else None
 
     def _need(self, line: Line) -> set[str]:
-        blob = " ".join([line.label, *line.queries, *line.musts])
+        spoken = [query for query in line.queries if not self._is_wider(line, query)]
+        blob = " ".join([line.label, *spoken, *line.musts])
         return {token for token in tokens(blob) if token not in _NOISE and len(token) >= 3}
 
     def _match_score(self, prod: Product, line: Line) -> int:
@@ -5882,11 +6334,12 @@ class Session:
 
     def _untried_phrasing(self, line: Line) -> str | None:
         for query in line.queries:
-            if query and query not in line.phrasing_tried:
+            if query and query not in line.phrasing_tried and not (self._is_wider(line, query) and line.pool):
                 return query
         broader = _broader_phrase(line.base_query or line.label)
         if broader and broader not in line.phrasing_tried and broader not in line.queries:
-            return broader
+            if not (self._is_wider(line, broader) and line.pool):
+                return broader
         return None
 
     def _shown_listing(self, line: Line) -> bool:
@@ -6111,7 +6564,7 @@ class Session:
             return
         owner = None
         for existing in self.lines:
-            if phrase_anchored(sent, existing.base_query or existing.label, existing.synonym or ""):
+            if phrase_anchored(sent, existing.base_query or existing.label, existing.synonym or "", existing.category):
                 owner = existing
                 break
         if owner is None:
@@ -6421,6 +6874,7 @@ class Session:
                 list(line.phrasing_tried),
                 self.attributes,
                 line.synonym,
+                line.category,
             )
         if not nxt:
             broader = _broader_phrase(line.base_query or line.label)
@@ -6428,8 +6882,9 @@ class Session:
                 nxt = broader
         if not nxt or nxt == current or nxt in line.phrasing_tried:
             return False
-        noun_bits = [word for word in content_words(line.base_query or line.label) if word not in _PROCESS_WORDS]
-        if nxt != line.synonym and noun_bits and not same_word(noun_bits[-1], tokens(nxt)):
+        if not query_ok(nxt) or not phrase_anchored(nxt, line.base_query or line.label, line.synonym, line.category):
+            return False
+        if self._is_wider(line, nxt) and (line.pool or line.seen_any):
             return False
         if nxt not in line.queries:
             line.queries.append(nxt)
