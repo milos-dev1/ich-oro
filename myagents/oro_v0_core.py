@@ -337,12 +337,12 @@ _GUIDE_DECIDE = (
     "question is a short plain question when asking, else null. "
     "reason is a short phrase. "
     "rejections is a list used only when declining: each item has listing_id, "
-    "reason_kind of contradiction or out_of_stock or over_cap, and requirement. "
+    "reason_kind of contradiction or nostock or over_cap, and requirement. "
     "Only needs the person named are firm. A row that is silent on a need does not clash with it. "
     "Missing detail is never a contradiction. "
     "Spelling and unit forms of the same value count as a match. "
-    "Decline only when every row has a rejection: it clashes with a named need, has no stock, "
-    "or is above the money cap. Name that reason per row in rejections. "
+    "Decline only when every row has a rejection: a named need clashes, stock is gone, "
+    "or the money cap is exceeded. Name that reason per row in rejections. "
     "When the request asks for cheapest, best, most or least, apply that among the rows that still fit. "
     "Prefer buying a fitting row over declining. "
     "When asking, name the item and two real values of an open trait the person would care about; "
@@ -2684,6 +2684,8 @@ def parse_decide(blob: Any) -> dict[str, Any] | None:
             kind = str(item.get("reason_kind") or "").strip().lower()
             if not isinstance(rid, str) or not _ID_EXACT.fullmatch(rid):
                 continue
+            if kind in ("nostock", "sold_out", "soldout"):
+                kind = "out_of_stock"
             if kind not in ("contradiction", "out_of_stock", "over_cap"):
                 continue
             rejections.append(
