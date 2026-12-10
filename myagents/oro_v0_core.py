@@ -71,7 +71,7 @@ _ROLE_BUDGET = {
     "roles": 1,
     "judge": 2,
     "final": 2,
-    "decide": 2,
+    "decide": 4,
     "switch": 2,
     "fill": 28,
     "repair": 4,
@@ -5826,8 +5826,10 @@ class Session:
         options = [value for value in self._option_values(line) if value not in line.last_keys]
         if len(options) < 2 or not line.pool:
             return False
-        # Two or more fitting rows that differ on an open property: ask once.
-        return True
+        # Ask when the request left the differing property open, or before a stop.
+        if stopping or self._vague(line) or self._torn(line) or self._unstated(line):
+            return True
+        return False
 
     def _acceptable(self, line: Line) -> list[Product]:
         return [prod for prod in line.pool.values() if prod.stock is not False and self._soft_take(prod, line)]
