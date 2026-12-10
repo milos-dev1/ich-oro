@@ -340,13 +340,15 @@ _GUIDE_DECIDE = (
     "reason_kind of contradiction or nostock or over_cap, and requirement. "
     "Only needs the person named are firm. A row that is silent on a need does not clash with it. "
     "Missing detail is never a contradiction. "
+    "A row whose detail is unknown is never a contradiction. "
+    "Trust the in_stock and within_cap flags from the rows; do not invent stock or money claims. "
     "Spelling and unit forms of the same value count as a match. "
     "Decline only when every row has a rejection: a named need clashes, stock is gone, "
     "or the money cap is exceeded. Name that reason per row in rejections. "
     "When the request asks for cheapest, best, most or least, apply that among the rows that still fit. "
     "Prefer buying a fitting row over declining. "
     "When asking, name the item and two real values of an open trait the person would care about; "
-    "never ask about a maker name, a seller name, or an id. "
+    "never ask about a maker name, a seller name, an aisle, or an id. "
     "Do not invent identifiers."
 )
 
@@ -454,6 +456,8 @@ class Product:
         self.confirmed = False
         self.has_flag = False
         self.title_key = ""
+        self.name = ""
+        self.aisle = ""
         self.claim_cache: dict[Any, list[tuple[str, str]]] = {}
         self.nulls: set[str] = set()
 
@@ -524,6 +528,8 @@ class Line:
         self.decide: dict[str, Any] | None = None
         self.decide_done = False
         self.decide_fallback = False
+        self.decide_exclude: set[str] = set()
+        self.decide_rerun = 0
 
 
 class RepeatGuard:
@@ -2583,33 +2589,210 @@ def enough_stock(prod: "Product", qty: int) -> bool:
     return True
 
 
-def compact_row(prod: "Product") -> dict[str, Any]:
-    """One seen row for the decide call: identifiers, short fields, stock, and money."""
+def product_name(prod: "Product") -> str:
+    """The row's own product name, never an aisle or department label."""
 
-    attrs = {**prod.shorts, **prod.nested}
-    title = ""
-    if prod.shorts:
-        title = max(prod.shorts.values(), key=lambda item: len(str(item)) if isinstance(item, str) else 0)
-        if not isinstance(title, str):
-            title = str(title or "")
-    stock_n = None
-    for key, value in prod.numbers.items():
-        if re.search(r"stock|avail|onhand|qty|quantity|limit", str(key), re.I):
-            stock_n = value
+    if isinstance(prod.name, str) and prod.name.strip():
+        return prod.name.strip()[:200]
+    best = ""
+    for key, value in prod.shorts.items():
+        if not isinstance(value, str) or len(value) < 3:
+            continue
+        low = plain_key(key).lower()
+        if re.search(r"aisle|categor|department|shelf|dept|group", low):
+            continue
+        if re.search(r"head|title|name|line|label", low) or len(value) > len(best):
+            if len(value) > len(best):
+                best = value
+    return best[:200]
+
+
+def product_aisle(prod: "Product") -> str:
+    """Aisle or department text on the row, if any."""
+
+    if isinstance(prod.aisle, str) and prod.aisle.strip():
+        return prod.aisle.strip()[:80]
+    for source in (prod.nested, prod.shorts):
+        for key, value in source.items():
+            if not isinstance(value, str) or not value.strip():
+                continue
+            low = plain_key(key).lower()
+            if re.search(r"aisle|categor|department|shelf|dept|group", low):
+                return value.strip()[:80]
+    return ""
+
+
+def sanitize_musts(musts: list[str], request: str, limit: int = 3) -> list[str]:
+    """At most a few short need phrases taken from the request. Drop story wording."""
+
+    heard = tokens(request or "")
+    out: list[str] = []
+    for raw in musts:
+        if not isinstance(raw, str) or not raw.strip():
+            continue
+        prop, value = split_constraint(raw)
+        # Prefer the value side of a named need; slot names alone are not needs.
+        target = value if ":" in str(raw) and value else raw
+        words = []
+        for word in _WORD.findall(str(target).lower()):
+            if word.isdigit():
+                words.append(word)
+                continue
+            if (
+                len(word) >= 2
+                and word not in _PROCESS_WORDS
+                and word not in _STORY_WORDS
+                and word not in _NOISE
+                and word not in _ATTR_SLOT_WORDS
+            ):
+                words.append(word)
+            if len(words) >= 4:
+                break
+        if not words:
+            continue
+        if not any(same_word(word, heard) for word in words):
+            continue
+        phrase = " ".join(words)
+        if len(phrase) > 40:
+            continue
+        if phrase not in out:
+            out.append(phrase)
+        if len(out) >= limit:
             break
+    return out
+
+
+def sane_option_value(value: str) -> bool:
+    """True for a shopper-visible value: real words, not a lone letter or bare number."""
+
+    text = str(value or "").strip()
+    if len(text) < 3:
+        return False
+    if re.fullmatch(r"\d+(?:\.\d+)?", text):
+        return False
+    if re.fullmatch(r"[A-Za-z]", text):
+        return False
+    words = content_words(text)
+    return bool(words)
+
+
+def category_tokens(line: "Line", request: str = "") -> set[str]:
+    """Words that name the requested aisle or category for a line."""
+
+    parts = [str(getattr(line, "category", "") or "")]
+    parts.extend(content_words(line.label)[:2])
+    found = {
+        word
+        for word in content_words(" ".join(parts))
+        if word not in _PROCESS_WORDS and word not in _NOISE and len(word) >= 3
+    }
+    if found:
+        return found
+    extras = [
+        word
+        for word in content_words(request or "")
+        if word not in _PROCESS_WORDS and word not in _NOISE and len(word) >= 3
+    ][:3]
+    return set(extras)
+
+
+def aisle_covers(prod: "Product", line: "Line", request: str = "") -> bool:
+    """True when the row's aisle covers the request's category words."""
+
+    aisle = product_aisle(prod)
+    if not aisle:
+        return False
+    need = category_tokens(line, request)
+    if not need:
+        return False
+    shown = tokens(aisle)
+    return any(same_word(word, shown) for word in need)
+
+
+def aisle_audience_veto(prod: "Product", request: str) -> bool:
+    """True when the aisle adds an audience or age-group word the request never used."""
+
+    aisle = product_aisle(prod)
+    if not aisle:
+        return False
+    heard = tokens(request or "")
+    for word in tokens(aisle) & _AUDIENCE_WORDS:
+        if not same_word(word, heard):
+            return True
+    return False
+
+
+def needs_positively_shown(prod: "Product", line: "Line") -> bool:
+    """True when every stated need is affirmatively present on the row."""
+
+    musts = list(line.hard_musts or line.musts or [])
+    if not musts and not line.bounds:
+        return True
+    for must in musts:
+        if bound_kind(must):
+            continue
+        if text_requirement_status(prod, must) != "yes":
+            return False
+    for bound in line.bounds:
+        if bound_status(prod, bound) != "yes":
+            return False
+    return True
+
+
+def name_overlap(prod: "Product", line: "Line") -> int:
+    """How many content words of the line's label appear in the product name."""
+
+    name = tokens(product_name(prod) or " ".join(prod.shorts.values()))
+    bits = [w for w in content_words(line.label) + content_words(line.base_query or "") if w not in _PROCESS_WORDS]
+    return sum(1 for word in bits if same_word(word, name))
+
+
+def compact_row(
+    prod: "Product",
+    *,
+    needs: list[str] | None = None,
+    within_cap: bool = True,
+    request: str = "",
+) -> dict[str, Any]:
+    """One seen row for the decide call: name, aisle, relevant facts, stock, and money."""
+
+    name = product_name(prod)
+    aisle = product_aisle(prod)
+    need_toks: set[str] = set()
+    for item in needs or []:
+        need_toks |= tokens(item)
+    need_toks |= tokens(request or "")
+    scored: list[tuple[int, str, str]] = []
+    for key, value in {**prod.shorts, **prod.nested}.items():
+        if not isinstance(value, str) or _nullish(value):
+            continue
+        plain = plain_key(key)
+        if identity_key(key) or plain == "title" or "title" in plain:
+            continue
+        if aisle and value.strip() == aisle:
+            continue
+        if name and value.strip() == name:
+            continue
+        score = len(tokens(value) & need_toks) * 2 + len(tokens(plain) & need_toks)
+        scored.append((score, str(key)[:40], value[:40]))
+    scored.sort(key=lambda item: (-item[0], item[1]))
+    attrs = {key: val for _score, key, val in scored[:8]}
     desc = ""
     for text in prod.texts:
-        if isinstance(text, str) and text.strip() and text != title:
+        if isinstance(text, str) and text.strip() and text != name and text != aisle:
             desc = text[:160]
             break
+    in_stock = prod.stock is not False and not notes_say_sold_out(prod)
     return {
         "id": prod.id,
-        "title": title[:80],
-        "attrs": {str(k)[:40]: str(v)[:40] for k, v in list(attrs.items())[:8]},
+        "name": name,
+        "aisle": aisle,
+        "attrs": attrs,
         "desc": desc,
         "price": prod.price,
-        "stock": prod.stock,
-        "stock_n": stock_n,
+        "in_stock": in_stock,
+        "within_cap": bool(within_cap),
+        "detail": "known" if prod.opened else "unknown",
     }
 
 
@@ -2617,7 +2800,15 @@ _IDENTITY_KEY_WORDS = frozenset(
     """
     brand brands seller sellers maker makers vendor vendors manufacturer manufacturers
     shop shops store stores merchant merchants name names title titles id ids sku asin
-    listing listings headline headlines
+    listing listings headline headlines options option aisle aisles category categories
+    department departments shelf shelves dept group groups
+    """.split()
+)
+
+_AUDIENCE_WORDS = frozenset(
+    """
+    men man mens women woman womens kids kid children child baby infant toddler
+    boy boys girl girls junior juniors adult adults teen teens
     """.split()
 )
 
@@ -2650,7 +2841,7 @@ def preference_pair(key: str, values: list[str]) -> bool:
 
     if identity_key(key):
         return False
-    cleaned = [str(v).strip() for v in values if isinstance(v, str) and str(v).strip()]
+    cleaned = [str(v).strip() for v in values if isinstance(v, str) and sane_option_value(v)]
     if len(cleaned) < 2:
         return False
     if all(looks_proper_name(v) for v in cleaned[:4]):
@@ -2857,14 +3048,20 @@ def query_options(
         if picked:
             values = picked
             break
+    explicit = " ".join(content_words(category or "")[:2])
+    wider = explicit or category_of(noun)
+    # Prefer an explicit category phrasing first so paging stays in that aisle.
+    if explicit and explicit != " ".join(words):
+        if values and len(content_words(explicit)) + len(values) <= 6:
+            add(" ".join(values + content_words(explicit)[:3]))
+        add(explicit)
     if values and len(words) + len(values) <= 6:
         add(" ".join(values + words))
     add(" ".join(words))
     if len(words) >= 2:
         add(noun)
     add(" ".join(content_words(synonym or "")[:3]))
-    wider = " ".join(content_words(category or "")[:2]) or category_of(noun)
-    if wider and wider != noun:
+    if wider and wider != explicit:
         add(wider)
     return options[:5]
 
@@ -2894,7 +3091,7 @@ def keep_paging(confirmed: bool, token: str | None) -> bool:
 def page_further(fetched: int, token: str | None) -> bool:
     """Read past the first page when the tool returned a continuation token."""
 
-    return fetched < 2 and bool(token and str(token).strip())
+    return fetched < 3 and bool(token and str(token).strip())
 
 
 def model_room(elapsed: float, timeout: float, *, closing: bool) -> bool:
@@ -3281,7 +3478,8 @@ def fallback_extract(query: str) -> dict[str, Any]:
     base["item"] = product
     base["product"] = product
     base["key_attrs"] = []
-    base["category"] = category_of(product.split()[-1]) if product else ""
+    # Broader aisle words are added later as follow-up queries, not as the first search.
+    base["category"] = ""
     return base
 
 
@@ -3437,7 +3635,7 @@ def parse_extract(obj: Any, query: str) -> dict[str, Any]:
         "anchored": True,
         "from_model": True,
         "synonym": also,
-        "category": category or category_of(product.split()[-1]),
+        "category": category,
     }
 
 
@@ -4319,6 +4517,9 @@ class Session:
         self.decline_overrides = 0
         self.question_props: dict[str, int] = {}
         self.decide_runs = 0
+        self.veto_counts: dict[str, int] = {}
+        self.drop_reasons: dict[str, int] = {}
+        self.decide_reruns = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4521,6 +4722,9 @@ class Session:
                     "decline_overrides": self.decline_overrides,
                     "question_props": dict(self.question_props),
                     "decide_runs": self.decide_runs,
+                    "decide_reruns": self.decide_reruns,
+                    "veto_counts": dict(self.veto_counts),
+                    "drop_reasons": dict(self.drop_reasons),
                     "decide_ok": len(self.decide_ok),
                 },
             )
@@ -5564,10 +5768,22 @@ class Session:
                 prod.confirmed = False
             return False
         if prod.id in self.decide_ok:
-            if self._hard_veto(prod, line) or prod.id in line.blocked:
+            kind = self._buy_veto_kind(prod, line)
+            if kind or prod.id in line.blocked:
+                if kind:
+                    self._log_veto(kind, prod)
                 line.blocked.add(prod.id)
                 prod.confirmed = False
                 self.decide_ok.discard(prod.id)
+                line.decide_exclude.add(prod.id)
+                if line.decide_rerun < 1 and not self._time_low():
+                    line.decide_rerun += 1
+                    self.decide_reruns += 1
+                    line.decide = None
+                    line.decide_done = False
+                    line.decide_fallback = False
+                    self._queue_extra_opens(line, 3)
+                line.chosen = None
                 return False
             prod.confirmed = True
             line.final_ids.add(prod.id)
@@ -5751,8 +5967,9 @@ class Session:
             if token in numbers:
                 kept.append(bound)
         line.bounds = kept
-        line.musts = hard
-        line.hard_musts = list(hard)
+        cleaned = sanitize_musts(hard, request, 3)
+        line.musts = cleaned if cleaned else hard[:3]
+        line.hard_musts = list(line.musts)
 
     def _anchor_queries(self, line: Line) -> None:
         base = line.base_query or line.label
@@ -5942,9 +6159,11 @@ class Session:
         return [prod for prod in line.pool.values() if prod.stock is not False and self._soft_take(prod, line)]
 
     def _option_pair(self, line: Line) -> tuple[str, list[str]] | None:
-        """Best open trait and two concrete values among acceptable rows, or None."""
+        """Best open trait and two concrete values among verified acceptable rows, or None."""
 
-        acceptable = self._acceptable(line)
+        acceptable = [prod for prod in self._acceptable(line) if prod.opened]
+        if len(acceptable) < 2:
+            acceptable = self._acceptable(line)
         if len(acceptable) < 2:
             return None
         bags: dict[str, list[str]] = {}
@@ -5959,6 +6178,8 @@ class Session:
                 if identity_key(key):
                     continue
                 if not isinstance(value, str) or _nullish(value) or _ID_EXACT.fullmatch(value):
+                    continue
+                if not sane_option_value(value):
                     continue
                 if _CODE_NAME.search(value) or "_" in value:
                     continue
@@ -5977,9 +6198,12 @@ class Session:
         for key, values in bags.items():
             if not preference_pair(key, values):
                 continue
-            if len(values) > len(best):
+            sane = [value for value in values if sane_option_value(value)]
+            if len(sane) < 2:
+                continue
+            if len(sane) > len(best):
                 best_key = key
-                best = values
+                best = sane
         if len(best) < 2:
             return None
         return best_key, best[:2]
@@ -6050,11 +6274,19 @@ class Session:
         prior = list(line.opens)
         if not self.inspect:
             return
-        ranked = self._ranked(line)
-        ids = [prod.id for prod in ranked[:2]]
+        want = 5 if len(self.lines) <= 1 else 2
+        finalists = self._finalists(line, want)
+        ids = [prod.id for prod in finalists if not prod.opened]
+        if len(ids) < want:
+            for prod in finalists:
+                if prod.id not in ids:
+                    ids.append(prod.id)
+                if len(ids) >= want:
+                    break
         chosen = self._choose(line)
         if chosen and chosen.id not in ids:
             ids.append(chosen.id)
+        ids = ids[:want]
         opens: list[tuple[str, str]] = []
         for index, pid in enumerate(ids):
             tools = self.inspect if index == 0 else self.inspect[:1]
@@ -6067,12 +6299,91 @@ class Session:
         if self.compare_tool and len(ids) >= self.compare_min:
             line.compares = [ids[: self.compare_max]]
 
+    def _note_drop(self, reason: str) -> None:
+        self.drop_reasons[reason] = self.drop_reasons.get(reason, 0) + 1
+
+    def _aisle_ok(self, prod: Product, line: Line) -> bool:
+        if aisle_audience_veto(prod, self.query or ""):
+            return False
+        return True
+
+    def _finalists(self, line: Line, limit: int | None = None) -> list[Product]:
+        """Top candidates to open before deciding: right aisle, in stock, under the cap, name overlap."""
+
+        if limit is None:
+            limit = 5 if len(self.lines) <= 1 else 2
+        pool = [prod for prod in line.pool.values() if prod.from_search or not prod.anchor]
+        # Prefer the same order the decider will see: ranked soft takes first.
+        ranked = [prod for prod in self._ranked(line) if prod in pool or prod.id in line.pool]
+        picked: list[Product] = []
+        for prod in ranked:
+            if prod.stock is False or notes_say_sold_out(prod) or not enough_stock(prod, line.qty):
+                continue
+            if not self._affordable(prod, line):
+                continue
+            if prod not in picked:
+                picked.append(prod)
+            if len(picked) >= limit:
+                return picked
+        scored: list[tuple[tuple[Any, ...], Product]] = []
+        for prod in pool:
+            if prod.id in {p.id for p in picked}:
+                continue
+            if prod.stock is False or notes_say_sold_out(prod) or not enough_stock(prod, line.qty):
+                continue
+            if not self._affordable(prod, line):
+                continue
+            audience = 1 if aisle_audience_veto(prod, self.query or "") else 0
+            aisle_hit = 0 if aisle_covers(prod, line, self.query or "") else 1
+            scored.append(
+                (
+                    (
+                        audience,
+                        aisle_hit,
+                        -confirmed_needs(prod, line),
+                        -name_overlap(prod, line),
+                        -self._match_score(prod, line),
+                        prod.price is None,
+                        prod.price if prod.price is not None else 10**12,
+                        prod.id,
+                    ),
+                    prod,
+                )
+            )
+        scored.sort(key=lambda item: item[0])
+        for _key, prod in scored:
+            picked.append(prod)
+            if len(picked) >= limit:
+                break
+        return picked
+
+    def _queue_extra_opens(self, line: Line, limit: int = 3) -> int:
+        """Open a few more unread rows. Returns how many were queued."""
+
+        if not self.inspect or self._time_low():
+            return 0
+        if self.max_steps - self.step <= 12:
+            return 0
+        if len(self.lines) > 1:
+            limit = min(limit, 2)
+        queued = {pid for _, pid in line.opens}
+        added = 0
+        for prod in self._finalists(line, 8):
+            if prod.opened or prod.id in queued or prod.id in line.decide_exclude:
+                continue
+            line.opens.append((self.inspect[0].name, prod.id))
+            queued.add(prod.id)
+            added += 1
+            if added >= limit:
+                break
+        return added
+
     def _verify_open(self, line: Line) -> None:
         """While no listing shows every stated requirement, read one more candidate's record."""
 
         if not self.inspect or self.endgame or self._time_low() or not line.opens_ready:
             return
-        room = 9 if self.strict else 5
+        room = (4 if self.strict else 2) if len(self.lines) > 1 else (9 if self.strict else 5)
         if line.open_at < len(line.opens) or line.extra_opens >= room or self.max_steps - self.step <= 10:
             return
         stated = bool(line.hard_musts or line.musts or self._live_hints(line))
@@ -6142,7 +6453,15 @@ class Session:
         ]
 
         def order(group: list[Product]) -> list[Product]:
-            fitting = [prod for prod in group if self._qualifies(prod, line)]
+            fitting: list[Product] = []
+            for prod in group:
+                if self._qualifies(prod, line):
+                    fitting.append(prod)
+                elif aisle_covers(prod, line, self.query or "") and self._aisle_ok(prod, line):
+                    # Keep a right-aisle row even when a noun filter missed.
+                    fitting.append(prod)
+                else:
+                    self._note_drop("no_fit")
 
             def shown(prod: Product) -> int:
                 return 0 if requirement_status(prod, line) == "yes" else 1
@@ -6159,14 +6478,20 @@ class Session:
                 head = tokens(" ".join(prod.shorts.values()))
                 return 0 if core and same_word(core, head) else 1
 
-            # A listing that shows the stated requirements comes first. Price or fit follows.
-            # The kind-of-item field match only breaks ties.
+            def aisle_rank(prod: Product) -> int:
+                if aisle_audience_veto(prod, self.query or ""):
+                    return 2
+                return 0 if aisle_covers(prod, line, self.query or "") else 1
+
+            # Aisle cover first, then shown needs, then name overlap and price.
             if self._wants_cheap():
                 return sorted(
                     fitting,
                     key=lambda prod: (
+                        aisle_rank(prod),
                         shown(prod),
                         hinted(prod),
+                        -name_overlap(prod, line),
                         prod.price is None,
                         prod.price if prod.price is not None else 10**12,
                         titled(prod),
@@ -6176,8 +6501,10 @@ class Session:
             return sorted(
                 fitting,
                 key=lambda prod: (
+                    aisle_rank(prod),
                     shown(prod),
                     hinted(prod),
+                    -name_overlap(prod, line),
                     -self._match_score(prod, line),
                     prod.price is None,
                     prod.price if prod.price is not None else 10**12,
@@ -6510,17 +6837,10 @@ class Session:
     def _hard_veto(self, prod: Product, line: Line) -> bool:
         """Sold out, over the money cap, or an explicit structured contradiction."""
 
-        if prod.stock is False or not enough_stock(prod, line.qty):
+        if self._buy_veto_kind(prod, line):
             return True
-        if notes_say_sold_out(prod):
-            return True
-        if not self._affordable(prod, line):
-            return True
-        if requirement_status(prod, line) == "no":
-            return True
-        if field_clash(prod, self.query):
-            return True
-        if self._contradicts(prod, line):
+        # Text-only negation without a structured field still blocks non-decide paths.
+        if self._contradicts(prod, line) and prod.id not in self.decide_ok:
             return True
         return False
 
@@ -6569,16 +6889,49 @@ class Session:
         return False
 
     def _decide_rows(self, line: Line) -> list[dict[str, Any]]:
+        needs = list(line.hard_musts or line.musts or [])
+        request = self.query or ""
         rows: list[dict[str, Any]] = []
-        for prod in self._ranked(line):
+        seen_ids: set[str] = set()
+
+        def add(prod: Product) -> None:
+            if prod.id in seen_ids or prod.id in line.decide_exclude:
+                return
             if prod.anchor and not prod.from_search and not prod.opened:
-                continue
-            rows.append(compact_row(prod))
+                return
+            seen_ids.add(prod.id)
+            rows.append(
+                compact_row(
+                    prod,
+                    needs=needs,
+                    within_cap=self._affordable(prod, line),
+                    request=request,
+                )
+            )
+
+        ranked = self._ranked(line)
+        for prod in ranked:
+            add(prod)
             if len(rows) >= 12:
                 break
+        # Never send only one row when more qualifying rows exist.
+        if len(rows) < 2:
+            for prod in list(line.pool.values()):
+                if prod.stock is False or not self._affordable(prod, line):
+                    self._note_drop("stock_or_cap")
+                    continue
+                if not self._aisle_ok(prod, line):
+                    self._note_drop("aisle_audience")
+                    continue
+                if self._qualifies(prod, line) or aisle_covers(prod, line, request):
+                    add(prod)
+                else:
+                    self._note_drop("no_fit")
+                if len(rows) >= 12:
+                    break
         if not rows:
             for prod in list(line.pool.values())[:12]:
-                rows.append(compact_row(prod))
+                add(prod)
         return rows
 
     def _shopper_replies(self) -> list[str]:
@@ -6614,17 +6967,93 @@ class Session:
 
         def rank(prod: Product) -> tuple[Any, ...]:
             shown = confirmed_needs(prod, line)
+            aisle = 0 if aisle_covers(prod, line, self.query or "") else 1
             price = prod.price if prod.price is not None else 10**12
             if self._wants_cheap():
-                return (-shown, price, prod.id)
+                return (aisle, -shown, price, prod.id)
             pick = str(self.plan.get("pick") or "")
             if pick in ("best", "most"):
-                return (-shown, price, prod.id)
+                return (aisle, -shown, price, prod.id)
             if pick in ("least",):
-                return (-shown, -price if prod.price is not None else 10**12, prod.id)
-            return (-shown, price, prod.id)
+                return (aisle, -shown, -price if prod.price is not None else 10**12, prod.id)
+            return (aisle, -shown, price, prod.id)
 
         return sorted(cands, key=rank)[0]
+
+    def _best_verified(
+        self,
+        line: Line,
+        *,
+        rejected: set[str] | None = None,
+        require_all_shown: bool = True,
+    ) -> Product | None:
+        """Best row that shows every need, matches aisle, and was not rejected by the decider."""
+
+        blocked = rejected or set()
+        cands: list[Product] = []
+        for prod in self._ranked(line) + list(line.pool.values()):
+            if prod.id in blocked or prod.id in line.blocked or prod.id in line.decide_exclude:
+                continue
+            if not self._soft_take(prod, line):
+                continue
+            if not self._aisle_ok(prod, line):
+                continue
+            if product_aisle(prod) and category_tokens(line, self.query or ""):
+                if not aisle_covers(prod, line, self.query or ""):
+                    continue
+            if require_all_shown and not needs_positively_shown(prod, line):
+                continue
+            if prod not in cands:
+                cands.append(prod)
+        if not cands:
+            return None
+
+        def rank(prod: Product) -> tuple[Any, ...]:
+            shown = confirmed_needs(prod, line)
+            price = prod.price if prod.price is not None else 10**12
+            return (-shown, -name_overlap(prod, line), price, prod.id)
+
+        return sorted(cands, key=rank)[0]
+
+    def _buy_veto_kind(self, prod: Product, line: Line) -> str | None:
+        """Stock, money, or structured-field clash. Soft silence is not a veto."""
+
+        if prod.stock is False or not enough_stock(prod, line.qty) or notes_say_sold_out(prod):
+            return "out_of_stock"
+        if not self._affordable(prod, line):
+            return "over_cap"
+        if requirement_status(prod, line) == "no" or field_clash(prod, self.query):
+            return "field_clash"
+        if self._claim_clash(prod, line) or self._slot_clash(prod, line):
+            return "contradiction"
+        return None
+
+    def _log_veto(self, kind: str, prod: Product | None = None) -> None:
+        self.veto_counts[kind] = self.veto_counts.get(kind, 0) + 1
+        try:
+            print("veto", {"kind": kind, "id": getattr(prod, "id", None)})
+        except Exception:
+            pass
+
+    def _filter_rejections(self, line: Line, guarded: dict[str, Any]) -> list[dict[str, Any]]:
+        """Drop stock/money rejections that code can disprove."""
+
+        kept: list[dict[str, Any]] = []
+        for item in guarded.get("rejections") or []:
+            if not isinstance(item, dict):
+                continue
+            pid = item.get("listing_id")
+            kind = str(item.get("reason_kind") or "")
+            prod = line.pool.get(pid) if isinstance(pid, str) else None
+            if prod is not None:
+                if kind == "over_cap" and self._affordable(prod, line):
+                    continue
+                if kind in ("out_of_stock", "nostock", "sold_out") and prod.stock is not False and enough_stock(
+                    prod, line.qty
+                ) and not notes_say_sold_out(prod):
+                    continue
+            kept.append(item)
+        return kept
 
     def _closest_stocked(self, line: Line) -> Product | None:
         """Closest in-stock, in-cap row even when a stated need clashes."""
@@ -6657,27 +7086,36 @@ class Session:
         }
 
     def _normalize_decide(self, line: Line, guarded: dict[str, Any] | None, seen: set[str]) -> dict[str, Any] | None:
-        """Buy is the default. A decline is kept only when no soft-acceptable row remains."""
+        """Buy stays. Decline/ask become a buy only when every need is shown on a matching aisle row."""
 
         if guarded is None:
             return None
         action = guarded.get("action")
+        rejected = {
+            str(item.get("listing_id"))
+            for item in (guarded.get("rejections") or [])
+            if isinstance(item, dict) and item.get("listing_id")
+        }
         if action == "buy":
             return guarded
         if action == "ask":
             question = guarded.get("question")
             pair = self._option_pair(line)
             if not pair:
-                best = self._best_soft(line)
-                return self._buy_from_prod(line, best, "ask without open trait") if best is not None else guarded
-            # Drop maker-style model questions; prefer a code-built trait question later.
+                best = self._best_verified(line, rejected=rejected)
+                if best is not None:
+                    self.decline_overrides += 1
+                    return self._buy_from_prod(line, best, "ask without open trait")
+                if self._maybe_rerun_decide(line):
+                    return None
+                return guarded
             if isinstance(question, str) and question.strip():
                 low = question.lower()
-                if any(word in low for word in ("brand", "seller", "maker", "vendor", "store")):
+                if any(word in low for word in ("brand", "seller", "maker", "vendor", "store", "aisle", "category", "option")):
                     guarded = {**guarded, "question": None}
             return guarded
         if action == "decline":
-            best = self._best_soft(line)
+            best = self._best_verified(line, rejected=rejected)
             if best is not None:
                 self.decline_overrides += 1
                 try:
@@ -6685,13 +7123,92 @@ class Session:
                 except Exception:
                     pass
                 return self._buy_from_prod(line, best, "override decline")
+            if self._maybe_rerun_decide(line):
+                return None
             return guarded
         return guarded
 
+    def _maybe_rerun_decide(self, line: Line) -> bool:
+        """Open a few unread rows and allow one more decide pass."""
+
+        if line.decide_rerun >= 1 or self._time_low():
+            return False
+        added = self._queue_extra_opens(line, 3)
+        line.decide_rerun += 1
+        self.decide_reruns += 1
+        line._await_opens = True  # type: ignore[attr-defined]
+        try:
+            print("decide_rerun", {"added": added, "exclude": sorted(line.decide_exclude)})
+        except Exception:
+            pass
+        return True
+
     def _run_decider(self, line: Line) -> dict[str, Any] | None:
+        def build_sets(rows: list[dict[str, Any]]) -> tuple[set[str], set[str], set[str]]:
+            seen = {row["id"] for row in rows}
+            stocked = {
+                prod.id
+                for prod in line.pool.values()
+                if prod.id in seen
+                and prod.stock is not False
+                and enough_stock(prod, line.qty)
+                and not notes_say_sold_out(prod)
+            }
+            affordable = {
+                prod.id
+                for prod in line.pool.values()
+                if prod.id in seen and self._affordable(prod, line)
+            }
+            return seen, stocked, affordable
+
+        def accept(
+            data: Any,
+            *,
+            seen: set[str],
+            stocked: set[str],
+            affordable: set[str],
+            allow_false_reject_rerun: bool,
+        ) -> dict[str, Any] | None:
+            content = (message_of(data).get("content") if data else "") or ""
+            parsed = parse_decide(parse_json_blob(content))
+            guarded = guard_decide(parsed, seen, stocked=stocked, affordable=affordable, want_qty=line.qty)
+            if guarded is None:
+                return None
+            filtered = self._filter_rejections(line, guarded)
+            if guarded.get("action") == "decline" and not filtered and (guarded.get("rejections") or []):
+                if allow_false_reject_rerun and line.decide_rerun < 1:
+                    line.decide_rerun += 1
+                    self.decide_reruns += 1
+                    line._force_retry = True  # type: ignore[attr-defined]
+                    return None
+                guarded = {**guarded, "rejections": []}
+            else:
+                guarded = {**guarded, "rejections": filtered}
+            if guarded.get("action") == "buy":
+                prod = line.pool.get(str(guarded.get("listing_id")))
+                if prod is None:
+                    return None
+                kind = self._buy_veto_kind(prod, line)
+                if kind:
+                    self._log_veto(kind, prod)
+                    line.decide_exclude.add(prod.id)
+                    if allow_false_reject_rerun and line.decide_rerun < 1:
+                        line.decide_rerun += 1
+                        self.decide_reruns += 1
+                        line._force_retry = True  # type: ignore[attr-defined]
+                    return None
+            return self._normalize_decide(line, guarded, seen)
+
         rows = self._decide_rows(line)
         if not rows:
-            return {"action": "decline", "listing_id": None, "quantity": line.qty, "question": None, "reason": "none seen", "rejections": []}
+            return {
+                "action": "decline",
+                "listing_id": None,
+                "quantity": line.qty,
+                "question": None,
+                "reason": "none seen",
+                "rejections": [],
+            }
         payload = {
             "task": "decide",
             "request": (self.query or "")[:900],
@@ -6705,37 +7222,46 @@ class Session:
             {"role": "system", "content": _GUIDE_DECIDE},
             {"role": "user", "content": json.dumps(payload, default=str)},
         ]
-        seen = {row["id"] for row in rows}
-        stocked = {
-            prod.id
-            for prod in line.pool.values()
-            if prod.id in seen and prod.stock is not False and enough_stock(prod, line.qty) and not notes_say_sold_out(prod)
-        }
-        affordable = {
-            prod.id
-            for prod in line.pool.values()
-            if prod.id in seen and self._affordable(prod, line)
-        }
-
-        def accept(data: Any) -> dict[str, Any] | None:
-            content = (message_of(data).get("content") if data else "") or ""
-            parsed = parse_decide(parse_json_blob(content))
-            guarded = guard_decide(parsed, seen, stocked=stocked, affordable=affordable, want_qty=line.qty)
-            if guarded is None:
-                return None
-            if guarded.get("action") == "buy":
-                prod = line.pool.get(str(guarded.get("listing_id")))
-                if prod is None or self._hard_veto(prod, line):
-                    return None
-            return self._normalize_decide(line, guarded, seen)
-
+        seen, stocked, affordable = build_sets(rows)
         self.decide_runs += 1
         first = self._complete("decide", messages, None, None, lanes=("heavy",))
-        guarded = accept(first)
+        guarded = accept(
+            first,
+            seen=seen,
+            stocked=stocked,
+            affordable=affordable,
+            allow_false_reject_rerun=True,
+        )
         if guarded is not None:
             return guarded
+        if getattr(line, "_force_retry", False):
+            line._force_retry = False  # type: ignore[attr-defined]
+            rows = self._decide_rows(line)
+            payload["rows"] = rows
+            messages = [
+                {"role": "system", "content": _GUIDE_DECIDE},
+                {"role": "user", "content": json.dumps(payload, default=str)},
+            ]
+            seen, stocked, affordable = build_sets(rows)
+            self.decide_runs += 1
+            retry = self._complete("decide", messages, None, None, lanes=("heavy", "spare"))
+            guarded = accept(
+                retry,
+                seen=seen,
+                stocked=stocked,
+                affordable=affordable,
+                allow_false_reject_rerun=False,
+            )
+            if guarded is not None:
+                return guarded
         second = self._complete("decide", messages, None, None, lanes=("spare",))
-        return accept(second)
+        return accept(
+            second,
+            seen=seen,
+            stocked=stocked,
+            affordable=affordable,
+            allow_false_reject_rerun=False,
+        )
 
     def _ensure_decided(self, line: Line) -> None:
         if line.decide_done:
@@ -6744,11 +7270,17 @@ class Session:
             return
         if self._pending_copy(line):
             return
-        line.decide_done = True
         try:
             result = self._run_decider(line)
         except Exception:
             result = None
+        if getattr(line, "_await_opens", False):
+            line._await_opens = False  # type: ignore[attr-defined]
+            line.decide_done = False
+            line.decide = None
+            line.decide_fallback = False
+            return
+        line.decide_done = True
         if result is None:
             line.decide_fallback = True
             line.decide = None
@@ -6756,7 +7288,6 @@ class Session:
         line.decide = result
         line.decide_fallback = False
         action = result.get("action")
-        reason = str(result.get("reason") or action or "other")[:80]
         if action == "decline":
             kind = "decline"
             rejections = result.get("rejections") or []
@@ -6817,32 +7348,52 @@ class Session:
     def _choose(self, line: Line) -> Product | None:
         """A stocked listing that is not contradicted. An unverified preference does not veto."""
 
-
         if line.decide and not line.decide_fallback:
             action = line.decide.get("action")
             if action == "buy":
                 pid = line.decide.get("listing_id")
                 prod = line.pool.get(pid) if isinstance(pid, str) else None
-                if prod is not None and prod.id not in line.blocked and not self._hard_veto(prod, line):
-                    return prod
+                if prod is not None and prod.id not in line.blocked and prod.id not in line.decide_exclude:
+                    kind = self._buy_veto_kind(prod, line)
+                    if kind is None:
+                        return prod
+                    self._log_veto(kind, prod)
+                    line.decide_exclude.add(prod.id)
+                    if line.decide_rerun < 1:
+                        line.decide_rerun += 1
+                        self.decide_reruns += 1
+                        line.decide = None
+                        line.decide_done = False
+                        self._queue_extra_opens(line, 3)
+                    return None
             elif action == "decline":
                 return None
             elif action == "ask":
-                # Waiting on a reply; do not lock a pick yet.
                 return None
+        if line.decide_fallback:
+            # Model never answered: walk ranked like a normal pick. Not a decline override.
+            pass
         ranked = self._ranked(line)
-        for prod in ranked:
-            if prod.id in line.blocked or prod.stock is False:
+        plain = [
+            prod
+            for prod in ranked
+            if prod.id not in line.blocked
+            and prod.id not in line.decide_exclude
+            and prod.stock is not False
+            and not aisle_audience_veto(prod, self.query or "")
+        ]
+        walk = plain if plain else ranked
+        for prod in walk:
+            if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
                 continue
             if requirement_status(prod, line) == "no":
                 continue
             if field_clash(prod, self.query):
-                # A field the shopper named holds another value in this listing.
                 continue
             if not self._strict_ok(prod, line):
                 continue
             return prod
-        return None
+        return self._best_soft(line)
 
     def _any_match(self, line: Line) -> Product | None:
         """A stocked listing from the line, used after a price note."""
@@ -7491,10 +8042,14 @@ class Session:
             nxt = self._hint_query(line) or None
             line.hint_tries += 1
         if nxt is None:
+            attrs = list(self.attributes)
+            for must in list(line.hard_musts or line.musts) + list(line.hints):
+                if must and must not in attrs:
+                    attrs.append(must)
             nxt = follow_up_query(
                 line.base_query or line.label,
                 list(line.phrasing_tried),
-                self.attributes,
+                attrs[:4],
                 line.synonym,
                 line.category,
             )
@@ -7829,7 +8384,15 @@ class Session:
             line.musts = [must for must in line.musts if must not in drop]
             line.prefs = [pref for pref in line.prefs if pref not in drop]
         line.settled.update(line.last_keys)
-        line.chosen = None
+        best = self._best_verified(line, require_all_shown=False) or self._best_soft(line)
+        if best is not None:
+            line.decide = self._buy_from_prod(line, best, "no preference")
+            line.decide_done = True
+            line.decide_fallback = False
+            self.decide_ok.add(best.id)
+            line.chosen = best
+        else:
+            line.chosen = None
 
     def _note_reply(self, line: Line, obs: Any) -> None:
         reply = longest_string(obs)
@@ -8103,7 +8666,14 @@ class Session:
             if isinstance(value, str) and not _ID_EXACT.fullmatch(value):
                 existing.texts.append(value)
                 existing.tokens |= tokens(value)
-                if len(value) <= 60:
+                key_low = str(key).lower()
+                if re.search(r"aisle|categor|department|shelf|dept|group", key_low):
+                    if not existing.aisle or len(value) > len(existing.aisle):
+                        existing.aisle = value.strip()[:80]
+                elif re.search(r"head|title|name|line|label", key_low):
+                    if len(value) <= 200 and len(value) > len(existing.name or ""):
+                        existing.name = value.strip()[:200]
+                if len(value) <= 80:
                     existing.shorts.setdefault(str(key), value)
             elif isinstance(value, dict):
                 for inner_key, inner in value.items():
@@ -8111,10 +8681,21 @@ class Session:
                         existing.nested.setdefault(str(inner_key), inner)
                         existing.texts.append(inner)
                         existing.tokens |= tokens(inner)
+                        inner_low = str(inner_key).lower()
+                        if re.search(r"aisle|categor|department|shelf|dept|group", inner_low):
+                            if not existing.aisle or len(inner) > len(existing.aisle):
+                                existing.aisle = inner.strip()[:80]
+                        elif re.search(r"head|title|name|line|label", inner_low):
+                            if len(inner) <= 200 and len(inner) > len(existing.name or ""):
+                                existing.name = inner.strip()[:200]
                     elif isinstance(inner, (int, float)) and not isinstance(inner, bool):
                         existing.numbers[str(inner_key)] = float(inner)
                         if existing.price is None and tokens(str(inner_key)) & _PRICE_WORDS:
                             existing.price = float(inner)
+        if not existing.name:
+            existing.name = product_name(existing)
+        if not existing.aisle:
+            existing.aisle = product_aisle(existing)
         self._twin_sweep(existing)
         return existing
 
