@@ -69,12 +69,12 @@ _ROLE_BUDGET = {
     "extract": 2,
     "brief": 1,
     "roles": 1,
-    "judge": 2,
+    "judge": 1,
     "final": 2,
     "decide": 4,
     "switch": 2,
-    "fill": 28,
-    "repair": 4,
+    "fill": 12,
+    "repair": 3,
 }
 
 _ID_EXACT = re.compile(r"p-[0-9a-fA-F]{6,}\Z")
@@ -330,17 +330,23 @@ _GUIDE_FINAL = (
 )
 _GUIDE_DECIDE = (
     "Read the request and the rows that were seen. Reply with one JSON object and no other text. "
+    "Default action is buy. "
     "action is buy, ask, or decline. "
     "listing_id is the chosen row id when buying, else null. "
     "quantity is an integer. "
     "question is a short plain question when asking, else null. "
     "reason is a short phrase. "
+    "rejections is a list used only when declining: each item has listing_id, "
+    "reason_kind of contradiction or nostock or over_cap, and requirement. "
     "Only needs the person named are firm. A row that is silent on a need does not clash with it. "
+    "Missing detail is never a contradiction. "
     "Spelling and unit forms of the same value count as a match. "
-    "Decline only when every row clashes with a named need, has no stock, or is above the money cap. "
+    "Decline only when every row has a rejection: a named need clashes, stock is gone, "
+    "or the money cap is exceeded. Name that reason per row in rejections. "
     "When the request asks for cheapest, best, most or least, apply that among the rows that still fit. "
     "Prefer buying a fitting row over declining. "
-    "When asking, name the item and the two real values that differ. "
+    "When asking, name the item and two real values of an open trait the person would care about; "
+    "never ask about a maker name, a seller name, or an id. "
     "Do not invent identifiers."
 )
 
@@ -2607,6 +2613,51 @@ def compact_row(prod: "Product") -> dict[str, Any]:
     }
 
 
+_IDENTITY_KEY_WORDS = frozenset(
+    """
+    brand brands seller sellers maker makers vendor vendors manufacturer manufacturers
+    shop shops store stores merchant merchants name names title titles id ids sku asin
+    listing listings headline headlines
+    """.split()
+)
+
+
+def identity_key(key: str) -> bool:
+    """True for maker/seller/id style field names that must not drive a question."""
+
+    words = set(content_words(plain_key(key)))
+    return bool(words & _IDENTITY_KEY_WORDS)
+
+
+def looks_proper_name(value: str) -> bool:
+    """Heuristic for a maker-style proper name: long Title Case with no digits."""
+
+    parts = [part for part in str(value or "").split() if part]
+    if not parts or any(ch.isdigit() for ch in value):
+        return False
+    if len(parts) > 2:
+        return False
+    for part in parts:
+        if len(part) < 5 or not part.isalpha():
+            return False
+        if not (part[0].isupper() and part[1:].islower()):
+            return False
+    return True
+
+
+def preference_pair(key: str, values: list[str]) -> bool:
+    """True when the open field is a trait a person would plausibly prefer, not a maker name."""
+
+    if identity_key(key):
+        return False
+    cleaned = [str(v).strip() for v in values if isinstance(v, str) and str(v).strip()]
+    if len(cleaned) < 2:
+        return False
+    if all(looks_proper_name(v) for v in cleaned[:4]):
+        return False
+    return True
+
+
 def parse_decide(blob: Any) -> dict[str, Any] | None:
     if not isinstance(blob, dict):
         return None
@@ -2623,6 +2674,28 @@ def parse_decide(blob: Any) -> dict[str, Any] | None:
         out["quantity"] = None
     question = blob.get("question")
     out["question"] = question.strip()[:160] if isinstance(question, str) and question.strip() else None
+    rejections: list[dict[str, Any]] = []
+    raw = blob.get("rejections")
+    if isinstance(raw, list):
+        for item in raw[:24]:
+            if not isinstance(item, dict):
+                continue
+            rid = item.get("listing_id")
+            kind = str(item.get("reason_kind") or "").strip().lower()
+            if not isinstance(rid, str) or not _ID_EXACT.fullmatch(rid):
+                continue
+            if kind in ("nostock", "sold_out", "soldout"):
+                kind = "out_of_stock"
+            if kind not in ("contradiction", "out_of_stock", "over_cap"):
+                continue
+            rejections.append(
+                {
+                    "listing_id": rid,
+                    "reason_kind": kind,
+                    "requirement": str(item.get("requirement") or "")[:80],
+                }
+            )
+    out["rejections"] = rejections
     return out
 
 
@@ -2658,6 +2731,21 @@ def guard_decide(
     if action == "decline":
         return parsed
     return None
+
+
+def confirmed_needs(prod: "Product", line: "Line") -> int:
+    """How many stated needs the row shows. Silence does not count."""
+
+    score = 0
+    for must in line.musts:
+        if bound_kind(must):
+            continue
+        if text_requirement_status(prod, must) == "yes":
+            score += 1
+    for bound in line.bounds:
+        if bound_status(prod, bound) == "yes":
+            score += 1
+    return score
 
 
 def requirement_status(prod: "Product", line: "Line") -> str:
@@ -4228,6 +4316,9 @@ class Session:
         self.decline_reasons: dict[str, int] = {}
         self.lane_calls: dict[str, int] = {"light": 0, "heavy": 0, "spare": 0}
         self.ask_events = 0
+        self.decline_overrides = 0
+        self.question_props: dict[str, int] = {}
+        self.decide_runs = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4427,6 +4518,9 @@ class Session:
                     "asks": self.asks_sent,
                     "ask_events": self.ask_events,
                     "decline_reasons": dict(self.decline_reasons),
+                    "decline_overrides": self.decline_overrides,
+                    "question_props": dict(self.question_props),
+                    "decide_runs": self.decide_runs,
                     "decide_ok": len(self.decide_ok),
                 },
             )
@@ -4652,8 +4746,10 @@ class Session:
                 return data
             if rate_hit:
                 delay = float(getattr(client, "rate_limit_retry_delay", 0.35) or 0.35)
-                time.sleep(min(delay, 0.8))
+                time.sleep(min(delay, 0.8) * (0.5 + random.random()))
                 continue
+            if lane == "light" and role == "fill":
+                time.sleep(0.02 + random.random() * 0.05)
             if role in ("judge", "final") and waited >= 0.8 * float(client.timeout):
                 # A slow reader is not asked again: the rule checks decide this step.
                 self.timed_out.add(role)
@@ -5192,10 +5288,15 @@ class Session:
                 and self.ask_tool
                 and not line.asked
                 and not self._time_low()
+                and self.asks_sent < 1
             ):
                 question = self._decide_question(line)
                 if question:
                     return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
+                best = self._best_soft(line)
+                if best is not None:
+                    line.decide = self._buy_from_prod(line, best, "ask skipped")
+                    self.decide_ok.add(best.id)
             if self._should_ask(line):
                 question = self._question(line)
                 if question:
@@ -5714,6 +5815,10 @@ class Session:
         if self.ask_tool is None or self._time_low() or self.step >= self.max_steps - 2:
             return None
         for line in self.lines:
+            if line.decide and line.decide.get("action") == "decline" and not line.asked:
+                question = self._pre_decline_question(line)
+                if question:
+                    return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
             if not self._should_ask(line, stopping=True):
                 continue
             question = self._question(line)
@@ -5821,12 +5926,14 @@ class Session:
         limit = min(2, max(0, cap))
         if self.asks_sent >= limit:
             return False
+        # One preference question before the buy; keep a message for a last-chance note.
+        if not stopping and self.asks_sent >= 1:
+            return False
         if not stopping and self.asks_sent >= max(0, limit - 1):
             return False
         options = [value for value in self._option_values(line) if value not in line.last_keys]
         if len(options) < 2 or not line.pool:
             return False
-        # Ask when the request left the differing property open, or before a stop.
         if stopping or self._vague(line) or self._torn(line) or self._unstated(line):
             return True
         return False
@@ -5834,12 +5941,12 @@ class Session:
     def _acceptable(self, line: Line) -> list[Product]:
         return [prod for prod in line.pool.values() if prod.stock is not False and self._soft_take(prod, line)]
 
-    def _option_values(self, line: Line) -> list[str]:
-        """Two concrete values from records that would each be accepted. The field name is not returned."""
+    def _option_pair(self, line: Line) -> tuple[str, list[str]] | None:
+        """Best open trait and two concrete values among acceptable rows, or None."""
 
         acceptable = self._acceptable(line)
         if len(acceptable) < 2:
-            return []
+            return None
         bags: dict[str, list[str]] = {}
         use_nested = any(prod.nested for prod in acceptable)
         noun = set(content_words(line.label))
@@ -5849,6 +5956,8 @@ class Session:
                 continue
             source = prod.nested if use_nested and prod.nested else prod.shorts
             for key, value in source.items():
+                if identity_key(key):
+                    continue
                 if not isinstance(value, str) or _nullish(value) or _ID_EXACT.fullmatch(value):
                     continue
                 if _CODE_NAME.search(value) or "_" in value:
@@ -5863,21 +5972,39 @@ class Session:
                 bags.setdefault(key, [])
                 if value not in bags[key]:
                     bags[key].append(value)
+        best_key = ""
         best: list[str] = []
-        for values in bags.values():
+        for key, values in bags.items():
+            if not preference_pair(key, values):
+                continue
             if len(values) > len(best):
+                best_key = key
                 best = values
-        return best[:2]
+        if len(best) < 2:
+            return None
+        return best_key, best[:2]
+
+    def _option_values(self, line: Line) -> list[str]:
+        """Two concrete values from records that would each be accepted. The field name is not returned."""
+
+        pair = self._option_pair(line)
+        return list(pair[1]) if pair else []
 
     def _question(self, line: Line) -> str | None:
         product = product_phrase(line.label, self.query)
         if not product:
             return None
-        options = [value for value in self._option_values(line) if value not in line.last_keys]
+        pair = self._option_pair(line)
+        if not pair:
+            return None
+        prop, values = pair
+        options = [value for value in values if value not in line.last_keys]
         if len(options) < 2:
             return None
         line.option_values = options[:2]
         line.last_keys.extend(options[:2])
+        label = plain_key(prop) or "option"
+        self.question_props[label] = self.question_props.get(label, 0) + 1
         text = shopper_text(f"For the {product}, would you prefer {options[0]} or {options[1]}?")
         clipped = clip_text(text, self.ask_param)
         return clipped or None
@@ -6404,7 +6531,42 @@ class Session:
             return False
         if self._hard_veto(prod, line):
             return False
+        if self._value_blocks_must(prod, line):
+            return False
         return self._qualifies(prod, line)
+
+    def _value_blocks_must(self, prod: Product, line: Line) -> bool:
+        """A compact field holds another value while a stated need is absent from the row."""
+
+        needs = [
+            word
+            for must in line.musts
+            for word in content_words(must)
+            if len(word) >= 3 and word not in _PROCESS_WORDS
+        ]
+        if not needs:
+            return False
+        noun = set(content_words(line.label))
+        missing = [word for word in needs if not same_word(word, prod.tokens)]
+        if not missing:
+            return False
+        for key, raw in list(prod.nested.items()) + list(prod.shorts.items()):
+            if identity_key(key):
+                continue
+            plain = plain_key(key)
+            if not plain or plain == "title" or "title" in plain:
+                continue
+            if not isinstance(raw, str) or _nullish(raw) or len(raw) > 24 or len(raw.split()) > 2:
+                continue
+            val = set(content_words(raw))
+            if not val or val & noun:
+                continue
+            if len(val) > 2:
+                continue
+            if any(same_word(word, val) for word in needs):
+                continue
+            return True
+        return False
 
     def _decide_rows(self, line: Line) -> list[dict[str, Any]]:
         rows: list[dict[str, Any]] = []
@@ -6441,10 +6603,95 @@ class Session:
                 found.append(text[:240])
         return found[-4:]
 
+    def _best_soft(self, line: Line) -> Product | None:
+        """Best in-stock, in-cap row with no hard contradiction. Silence ranks below confirmation."""
+
+        cands = [prod for prod in self._ranked(line) if self._soft_take(prod, line)]
+        if not cands:
+            cands = [prod for prod in line.pool.values() if self._soft_take(prod, line)]
+        if not cands:
+            return None
+
+        def rank(prod: Product) -> tuple[Any, ...]:
+            shown = confirmed_needs(prod, line)
+            price = prod.price if prod.price is not None else 10**12
+            if self._wants_cheap():
+                return (-shown, price, prod.id)
+            pick = str(self.plan.get("pick") or "")
+            if pick in ("best", "most"):
+                return (-shown, price, prod.id)
+            if pick in ("least",):
+                return (-shown, -price if prod.price is not None else 10**12, prod.id)
+            return (-shown, price, prod.id)
+
+        return sorted(cands, key=rank)[0]
+
+    def _closest_stocked(self, line: Line) -> Product | None:
+        """Closest in-stock, in-cap row even when a stated need clashes."""
+
+        cands = []
+        for prod in line.pool.values():
+            if prod.id in line.blocked:
+                continue
+            if prod.stock is False or not enough_stock(prod, line.qty) or notes_say_sold_out(prod):
+                continue
+            if not self._affordable(prod, line):
+                continue
+            if not self._qualifies(prod, line) and requirement_status(prod, line) == "no":
+                # keep near-misses that still name the item
+                if not same_word(self._core_word(line) or "", prod.tokens):
+                    continue
+            cands.append(prod)
+        if not cands:
+            return None
+        return sorted(cands, key=lambda prod: (-confirmed_needs(prod, line), prod.price is None, prod.price or 10**12))[0]
+
+    def _buy_from_prod(self, line: Line, prod: Product, reason: str) -> dict[str, Any]:
+        return {
+            "action": "buy",
+            "listing_id": prod.id,
+            "quantity": line.qty,
+            "question": None,
+            "reason": reason[:120],
+            "rejections": [],
+        }
+
+    def _normalize_decide(self, line: Line, guarded: dict[str, Any] | None, seen: set[str]) -> dict[str, Any] | None:
+        """Buy is the default. A decline is kept only when no soft-acceptable row remains."""
+
+        if guarded is None:
+            return None
+        action = guarded.get("action")
+        if action == "buy":
+            return guarded
+        if action == "ask":
+            question = guarded.get("question")
+            pair = self._option_pair(line)
+            if not pair:
+                best = self._best_soft(line)
+                return self._buy_from_prod(line, best, "ask without open trait") if best is not None else guarded
+            # Drop maker-style model questions; prefer a code-built trait question later.
+            if isinstance(question, str) and question.strip():
+                low = question.lower()
+                if any(word in low for word in ("brand", "seller", "maker", "vendor", "store")):
+                    guarded = {**guarded, "question": None}
+            return guarded
+        if action == "decline":
+            best = self._best_soft(line)
+            if best is not None:
+                self.decline_overrides += 1
+                try:
+                    print("decline_override", {"id": best.id, "reason": guarded.get("reason"), "seen": len(seen)})
+                except Exception:
+                    pass
+                return self._buy_from_prod(line, best, "override decline")
+            return guarded
+        return guarded
+
     def _run_decider(self, line: Line) -> dict[str, Any] | None:
         rows = self._decide_rows(line)
         if not rows:
-            return {"action": "decline", "listing_id": None, "quantity": line.qty, "question": None, "reason": "none seen"}
+            return {"action": "decline", "listing_id": None, "quantity": line.qty, "question": None, "reason": "none seen", "rejections": []}
         payload = {
             "task": "decide",
             "request": (self.query or "")[:900],
@@ -6474,12 +6721,15 @@ class Session:
             content = (message_of(data).get("content") if data else "") or ""
             parsed = parse_decide(parse_json_blob(content))
             guarded = guard_decide(parsed, seen, stocked=stocked, affordable=affordable, want_qty=line.qty)
-            if guarded and guarded.get("action") == "buy":
+            if guarded is None:
+                return None
+            if guarded.get("action") == "buy":
                 prod = line.pool.get(str(guarded.get("listing_id")))
                 if prod is None or self._hard_veto(prod, line):
                     return None
-            return guarded
+            return self._normalize_decide(line, guarded, seen)
 
+        self.decide_runs += 1
         first = self._complete("decide", messages, None, None, lanes=("heavy",))
         guarded = accept(first)
         if guarded is not None:
@@ -6508,21 +6758,61 @@ class Session:
         action = result.get("action")
         reason = str(result.get("reason") or action or "other")[:80]
         if action == "decline":
-            self.decline_reasons[reason] = self.decline_reasons.get(reason, 0) + 1
+            kind = "decline"
+            rejections = result.get("rejections") or []
+            if rejections:
+                kind = str(rejections[0].get("reason_kind") or kind)
+            self.decline_reasons[kind] = self.decline_reasons.get(kind, 0) + 1
         if action == "ask":
             self.ask_events += 1
         if action == "buy" and isinstance(result.get("listing_id"), str):
             self.decide_ok.add(result["listing_id"])
 
     def _decide_question(self, line: Line) -> str | None:
+        # Prefer a code-built trait question; model text is only a fallback when it is clean.
+        built = self._question(line)
+        if built:
+            return built
         decided = line.decide or {}
         raw = decided.get("question") if isinstance(decided, dict) else None
         if isinstance(raw, str) and raw.strip():
+            low = raw.lower()
+            if any(word in low for word in ("brand", "seller", "maker", "vendor", "store", "p-")):
+                return None
             text = shopper_text(raw.strip())
             clipped = clip_text(text, self.ask_param)
             if clipped:
                 return clipped
-        return self._question(line)
+        return None
+
+    def _pre_decline_question(self, line: Line) -> str | None:
+        """Last chance: ask whether the closest in-stock, in-cap row is acceptable."""
+
+        if self.ask_tool is None or self._time_low() or line.asked:
+            return None
+        try:
+            cap = int(self.plan.get("message_cap") or 0)
+        except (TypeError, ValueError):
+            cap = 0
+        if self.asks_sent >= max(0, min(2, cap)):
+            return None
+        prod = self._closest_stocked(line)
+        if prod is None:
+            return None
+        product = product_phrase(line.label, self.query) or line.label
+        title = ""
+        if prod.shorts:
+            title = max((str(v) for v in prod.shorts.values() if isinstance(v, str)), key=len, default="")
+        detail = title[:40] if title else (prod.id[-6:] if prod.id else "this one")
+        # Avoid ids in the spoken text.
+        if _ID_FIND.search(detail):
+            detail = "this one"
+        price = f" at {int(prod.price)}" if prod.price is not None else ""
+        text = shopper_text(f"Would the {product} ({detail}{price}) work for you?")
+        clipped = clip_text(text, self.ask_param)
+        if clipped:
+            self.question_props["pre_decline"] = self.question_props.get("pre_decline", 0) + 1
+        return clipped or None
 
     def _choose(self, line: Line) -> Product | None:
         """A stocked listing that is not contradicted. An unverified preference does not veto."""
@@ -7510,8 +7800,7 @@ class Session:
 
     def _seed_refs(self) -> None:
         judged: dict[str, Any] = {}
-        if self.query.strip() and self.budget.allow("judge"):
-            judged = self._judge({"kind": "request", "text": self.query[:1200]})
+        # Prefer saving the cheap-lane budget for later fills; chains still enqueue below.
         if not isinstance(judged, dict):
             judged = {}
         for index, line in enumerate(self.lines):
