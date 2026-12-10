@@ -1754,21 +1754,21 @@ def _register(kind: str, models: tuple[str, ...], tokens: int, settings: dict[st
 _register('loop', (LIGHT, SPARE), 6000, {LIGHT: {'reasoning': {'effort': LOOP_EFFORT}}})
 _register('brief', (LIGHT,), 4000, {LIGHT: {'reasoning': {'effort': BRIEF_EFFORT}}})
 _register('forbid', (LIGHT,), 600, {LIGHT: {'reasoning': {'effort': FORBID_EFFORT}}})
-_register('brief.dear', (HEAVY, LIGHT), 2500)
-_register('brief.shelf', (HEAVY,), 2500)
+_register('brief.dear', (LIGHT, HEAVY), 2500)
+_register('brief.shelf', (LIGHT, HEAVY), 2500)
 _register('brief.late', (LIGHT, HEAVY), 2500)
 _register('brief.ends', (LIGHT, HEAVY), 1500)
-_register('unmix', (HEAVY, LIGHT), 1500)
-_register('firmness', (HEAVY,), 1500)
+_register('unmix', (LIGHT, HEAVY), 1500)
+_register('firmness', (HEAVY, LIGHT), 1500)
 _register('shape', (LIGHT, HEAVY), 2500)
 _register('note', (LIGHT, SPARE), 2500)
 _register('dropped', (LIGHT, SPARE), 2500)
-_register('plan', (HEAVY, LIGHT), 6000, {HEAVY: {'reasoning': {'effort': PLAN_EFFORT}}, LIGHT: {'reasoning': {'effort': PLAN_EFFORT}}})
-_register('hear', (HEAVY, LIGHT), 2500)
+_register('plan', (LIGHT, HEAVY), 6000, {HEAVY: {'reasoning': {'effort': PLAN_EFFORT}}, LIGHT: {'reasoning': {'effort': PLAN_EFFORT}}})
+_register('hear', (LIGHT, HEAVY), 2500)
 _register('sense', (LIGHT,), 2500)
-_register('rehear', (HEAVY,), 2500)
+_register('rehear', (LIGHT, HEAVY), 2500)
 _register('trail', (LIGHT, HEAVY), 8000, {LIGHT: {'reasoning': {'effort': TRAIL_EFFORT}}})
-_register('link_pick', (HEAVY,), 600)
+_register('link_pick', (HEAVY, LIGHT), 600)
 _register('gate', (LIGHT, HEAVY), 3500)
 _register('fitwords', (LIGHT,), 600)
 _register('check', (LIGHT,), 5000, {LIGHT: {'reasoning': {'effort': CHECK_EFFORT}}})
@@ -1776,7 +1776,7 @@ _register('check.judges', (HEAVY, LIGHT), 3000)
 _register('swap', (LIGHT, HEAVY), 3500)
 _register('rows', (LIGHT,), 3000, {LIGHT: {'reasoning': {'effort': ROWS_EFFORT}}})
 _register('audit', (LIGHT,), AUDIT_TOKENS, {LIGHT: {'reasoning': {'effort': AUDIT_EFFORT}}})
-_register('audit.dear', (HEAVY,), 4000, {HEAVY: {'reasoning': {'effort': AUDIT_DEAR_EFFORT}}})
+_register('audit.dear', (HEAVY, LIGHT), 4000, {HEAVY: {'reasoning': {'effort': AUDIT_DEAR_EFFORT}}})
 
 def _request(kind: str, model: str, messages: list[dict[str, Any]], max_tokens: int, tools: list[dict[str, Any]] | None) -> dict[str, Any]:
     sent = messages
@@ -2164,7 +2164,9 @@ class Runtime:
         if self.spend_guard.over_tight():
             limit = min(limit, self.limits.spend_soft * 0.65)
             return [LIGHT] if self.cost <= limit else []
-        if self.cost <= limit and self.cost + self.limits.heavy_room <= self.limits.spend_hard:
+        # Keep Sonnet near ~20% of spend: escalate only while under a narrow band.
+        sonnet_band = min(limit, self.limits.spend_soft * 0.22)
+        if self.cost <= sonnet_band and self.cost + self.limits.heavy_room <= self.limits.spend_hard:
             return [HEAVY, LIGHT]
         return [LIGHT] if self.cost <= self.limits.spend_hard else []
 
@@ -8726,7 +8728,7 @@ class Interview:
             self.budget = heard['budget']
 
     @_part
-    def sx_hear(self, sent: list[tuple[int, str, str]], models: tuple[str, ...]=(HEAVY, LIGHT), sizes: list[int] | None=None) -> dict[str, Any]:
+    def sx_hear(self, sent: list[tuple[int, str, str]], models: tuple[str, ...]=(LIGHT, HEAVY), sizes: list[int] | None=None) -> dict[str, Any]:
         sizes = (list(sizes or []) + [1] * len(sent))[:len(sent)]
         if max(sizes + [1]) <= 1 and self.quiet_reply(sent):
             self.trace.append({'kind': 'quiet_reply', 'a': sent[0][2][:80]})
