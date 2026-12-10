@@ -1872,3 +1872,101 @@ def test_rate_limit_moves_to_the_next_lane(monkeypatch):
     assert hits == ["light", "heavy"]
     assert session.lane_calls["light"] == 1
     assert session.lane_calls["heavy"] == 1
+
+
+def test_decline_is_overridden_when_a_silent_row_still_fits():
+    session = _session("I need a blue ceramic mug under 5000")
+    session.plan["budget"] = {"amount": 5000, "scope": "total"}
+    line = _line("ceramic mug", ["blue"])
+    quiet = _product("p-aaaaaaaaaaaa", price=900, title="ceramic mug")
+    clash = _product("p-bbbbbbbbbbbb", price=800, color="red", title="ceramic mug")
+    for prod in (quiet, clash):
+        prod.from_search = True
+    line.pool = {quiet.id: quiet, clash.id: clash}
+    session.lines = [line]
+    out = session._normalize_decide(
+        line,
+        {
+            "action": "decline",
+            "listing_id": None,
+            "quantity": 1,
+            "question": None,
+            "reason": "missing blue",
+            "rejections": [
+                {"listing_id": quiet.id, "reason_kind": "contradiction", "requirement": "blue"},
+                {"listing_id": clash.id, "reason_kind": "contradiction", "requirement": "blue"},
+            ],
+        },
+        {quiet.id, clash.id},
+    )
+    assert out is not None
+    assert out["action"] == "buy"
+    assert out["listing_id"] == quiet.id
+    assert session.decline_overrides == 1
+
+
+def test_decline_is_kept_when_every_row_is_blocked():
+    session = _session("I need a blue ceramic mug under 1000")
+    session.plan["budget"] = {"amount": 1000, "scope": "total"}
+    line = _line("ceramic mug", ["blue"])
+    sold = _product("p-aaaaaaaaaaaa", price=500, color="blue", title="ceramic mug")
+    sold.stock = False
+    dear = _product("p-bbbbbbbbbbbb", price=5000, color="blue", title="ceramic mug")
+    clash = _product("p-cccccccccccc", price=800, color="red", title="ceramic mug")
+    for prod in (sold, dear, clash):
+        prod.from_search = True
+    line.pool = {sold.id: sold, dear.id: dear, clash.id: clash}
+    session.lines = [line]
+    out = session._normalize_decide(
+        line,
+        {
+            "action": "decline",
+            "listing_id": None,
+            "quantity": 1,
+            "question": None,
+            "reason": "none fit",
+            "rejections": [
+                {"listing_id": sold.id, "reason_kind": "out_of_stock", "requirement": ""},
+                {"listing_id": dear.id, "reason_kind": "over_cap", "requirement": "1000"},
+                {"listing_id": clash.id, "reason_kind": "contradiction", "requirement": "blue"},
+            ],
+        },
+        {sold.id, dear.id, clash.id},
+    )
+    assert out is not None
+    assert out["action"] == "decline"
+    assert session.decline_overrides == 0
+    assert session._best_soft(line) is None
+
+
+def test_no_question_when_rows_differ_only_by_brand():
+    session = _session("I need a ceramic mug")
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    a = _product("p-aaaaaaaaaaaa", price=10, brand="Molusa", title="ceramic mug")
+    b = _product("p-bbbbbbbbbbbb", price=12, brand="Saqisa", title="ceramic mug")
+    for prod in (a, b):
+        prod.from_search = True
+    line.pool = {a.id: a, b.id: b}
+    session.lines = [line]
+    assert agent.preference_pair("brand", ["Molusa", "Saqisa"]) is False
+    assert session._option_values(line) == []
+    assert session._question(line) is None
+
+
+def test_question_when_rows_differ_on_an_open_generic_trait():
+    session = _session("I need a ceramic mug")
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    a = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="ceramic mug")
+    b = _product("p-bbbbbbbbbbbb", price=12, hue="red", title="ceramic mug")
+    for prod in (a, b):
+        prod.from_search = True
+    line.pool = {a.id: a, b.id: b}
+    session.lines = [line]
+    values = session._option_values(line)
+    assert set(values) == {"blue", "red"}
+    question = session._question(line)
+    assert question is not None
+    assert "blue" in question and "red" in question
+    assert "hue" not in question.lower()
