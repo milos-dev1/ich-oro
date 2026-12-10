@@ -58,8 +58,9 @@ _LANE_ORDER = {
     "roles": ("heavy", "light", "spare"),
     "judge": ("light",),
     "final": ("spare",),
+    "decide": ("heavy", "spare"),
     "switch": ("light",),
-    "fill": ("light",),
+    "fill": ("light", "heavy"),
     "repair": ("light",),
 }
 _CALL_CAP = 40
@@ -68,11 +69,12 @@ _ROLE_BUDGET = {
     "extract": 2,
     "brief": 1,
     "roles": 1,
-    "judge": 4,
+    "judge": 2,
     "final": 2,
+    "decide": 4,
     "switch": 2,
-    "fill": 48,
-    "repair": 6,
+    "fill": 28,
+    "repair": 4,
 }
 
 _ID_EXACT = re.compile(r"p-[0-9a-fA-F]{6,}\Z")
@@ -326,6 +328,21 @@ _GUIDE_FINAL = (
     "need is the wording of the request, listing_value is what the listing itself shows "
     "for that same attribute. Leave clash empty when the listing does not mention it."
 )
+_GUIDE_DECIDE = (
+    "Read the request and the rows that were seen. Reply with one JSON object and no other text. "
+    "action is buy, ask, or decline. "
+    "listing_id is the chosen row id when buying, else null. "
+    "quantity is an integer. "
+    "question is a short plain question when asking, else null. "
+    "reason is a short phrase. "
+    "Only needs the person named are firm. A row that is silent on a need does not clash with it. "
+    "Spelling and unit forms of the same value count as a match. "
+    "Decline only when every row clashes with a named need, has no stock, or is above the money cap. "
+    "When the request asks for cheapest, best, most or least, apply that among the rows that still fit. "
+    "Prefer buying a fitting row over declining. "
+    "When asking, name the item and the two real values that differ. "
+    "Do not invent identifiers."
+)
 
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
 _ROLE_NAMES = frozenset(
@@ -498,6 +515,9 @@ class Line:
         self.vocab_cache: tuple[Any, set[str]] | None = None
         self.full_cache: tuple[Any, bool] | None = None
         self.extra_opens = 0
+        self.decide: dict[str, Any] | None = None
+        self.decide_done = False
+        self.decide_fallback = False
 
 
 class RepeatGuard:
@@ -2557,6 +2577,89 @@ def enough_stock(prod: "Product", qty: int) -> bool:
     return True
 
 
+def compact_row(prod: "Product") -> dict[str, Any]:
+    """One seen row for the decide call: identifiers, short fields, stock, and money."""
+
+    attrs = {**prod.shorts, **prod.nested}
+    title = ""
+    if prod.shorts:
+        title = max(prod.shorts.values(), key=lambda item: len(str(item)) if isinstance(item, str) else 0)
+        if not isinstance(title, str):
+            title = str(title or "")
+    stock_n = None
+    for key, value in prod.numbers.items():
+        if re.search(r"stock|avail|onhand|qty|quantity|limit", str(key), re.I):
+            stock_n = value
+            break
+    desc = ""
+    for text in prod.texts:
+        if isinstance(text, str) and text.strip() and text != title:
+            desc = text[:160]
+            break
+    return {
+        "id": prod.id,
+        "title": title[:80],
+        "attrs": {str(k)[:40]: str(v)[:40] for k, v in list(attrs.items())[:8]},
+        "desc": desc,
+        "price": prod.price,
+        "stock": prod.stock,
+        "stock_n": stock_n,
+    }
+
+
+def parse_decide(blob: Any) -> dict[str, Any] | None:
+    if not isinstance(blob, dict):
+        return None
+    action = str(blob.get("action") or "").strip().lower()
+    if action not in ("buy", "ask", "decline"):
+        return None
+    out: dict[str, Any] = {"action": action, "reason": str(blob.get("reason") or "")[:120]}
+    lid = blob.get("listing_id")
+    out["listing_id"] = lid if isinstance(lid, str) and _ID_EXACT.fullmatch(lid) else None
+    qty = blob.get("quantity")
+    try:
+        out["quantity"] = int(qty) if qty is not None else None
+    except (TypeError, ValueError):
+        out["quantity"] = None
+    question = blob.get("question")
+    out["question"] = question.strip()[:160] if isinstance(question, str) and question.strip() else None
+    return out
+
+
+def guard_decide(
+    parsed: dict[str, Any] | None,
+    seen: set[str],
+    *,
+    stocked: set[str],
+    affordable: set[str],
+    want_qty: int,
+) -> dict[str, Any] | None:
+    """Hard code guards on a decide reply. Rejects unseen, sold-out, and over-budget buys."""
+
+    if not parsed:
+        return None
+    action = parsed.get("action")
+    if action == "buy":
+        lid = parsed.get("listing_id")
+        if not isinstance(lid, str) or lid not in seen:
+            return None
+        if lid not in stocked:
+            return None
+        if lid not in affordable:
+            return None
+        qty = parsed.get("quantity")
+        if qty is None:
+            parsed = {**parsed, "quantity": want_qty}
+        elif int(qty) != int(want_qty):
+            parsed = {**parsed, "quantity": want_qty}
+        return parsed
+    if action == "ask":
+        return parsed
+    if action == "decline":
+        return parsed
+    return None
+
+
 def requirement_status(prod: "Product", line: "Line") -> str:
     """yes only when every hard requirement is shown. Unsure and no both fail a cart."""
 
@@ -4121,6 +4224,10 @@ class Session:
         self.strict = strict_request(self.query)
         self.calls = 0
         self.rescues = 0
+        self.decide_ok: set[str] = set()
+        self.decline_reasons: dict[str, int] = {}
+        self.lane_calls: dict[str, int] = {"light": 0, "heavy": 0, "spare": 0}
+        self.ask_events = 0
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4311,6 +4418,20 @@ class Session:
                     self._force_close()
                 except Exception:
                     pass
+        try:
+            print(
+                "episode_stats",
+                {
+                    "calls": self.calls,
+                    "lane_calls": dict(self.lane_calls),
+                    "asks": self.asks_sent,
+                    "ask_events": self.ask_events,
+                    "decline_reasons": dict(self.decline_reasons),
+                    "decide_ok": len(self.decide_ok),
+                },
+            )
+        except Exception:
+            pass
         return self.dialogue
 
     def _drive(self) -> None:
@@ -4452,6 +4573,7 @@ class Session:
                             line.rescan = False
                             line.rescanned = True
                         if line.chosen is None and line.pool:
+                            self._ensure_decided(line)
                             line.chosen = self._choose(line)
 
     def _capped(self) -> bool:
@@ -4474,19 +4596,23 @@ class Session:
         force: str | None,
         lanes: tuple[str, ...] | None = None,
     ) -> Any:
-        if self._capped():
+        if self._capped() and role != "decide":
             self._enter_cap()
             return None
-        if not self.budget.allow(role) or time.monotonic() >= self.hard_stop or role in self.timed_out:
+        if role != "decide" and (
+            not self.budget.allow(role) or time.monotonic() >= self.hard_stop or role in self.timed_out
+        ):
+            return None
+        if role == "decide" and not self.budget.allow(role) and self.budget.used.get(role, 0) >= _ROLE_BUDGET.get(role, 2):
             return None
         lanes = lanes or _LANE_ORDER.get(role, ("light",))
         if role == "judge" and not self.budget.used.get("judge"):
             lanes = ("heavy", "light")
-        closing = role in ("final", "repair")
+        closing = role in ("final", "repair", "decide")
         for lane in lanes:
             client = CLIENTS[lane]
             span = float(client.timeout)
-            if role == "final":
+            if role in ("final", "decide"):
                 span *= max(1, int(getattr(client, "max_retries", 1) or 1))
             if not model_room(self._elapsed(), span, closing=closing or role == "fill" and self.endgame):
                 continue
@@ -4502,15 +4628,32 @@ class Session:
                 else:
                     body["tool_choice"] = "auto"
             started = time.monotonic()
+            data = None
+            rate_hit = False
             try:
-                data = client.post("/inference/chat/completions", json_data=body)
-            except Exception:
+                if hasattr(client, "post_verbose"):
+                    result = client.post_verbose("/inference/chat/completions", json_data=body)
+                    data = result.data if result is not None else None
+                    err = getattr(result, "error", None) if result is not None else None
+                    if data is None and isinstance(err, dict) and err.get("status") == 429:
+                        rate_hit = True
+                else:
+                    data = client.post("/inference/chat/completions", json_data=body)
+            except Exception as exc:
                 data = None
+                text = str(exc)
+                if "429" in text:
+                    rate_hit = True
             waited = time.monotonic() - started
             self.budget.hit(role)
             self.calls += 1
+            self.lane_calls[lane] = self.lane_calls.get(lane, 0) + 1
             if data:
                 return data
+            if rate_hit:
+                delay = float(getattr(client, "rate_limit_retry_delay", 0.35) or 0.35)
+                time.sleep(min(delay, 0.8))
+                continue
             if role in ("judge", "final") and waited >= 0.8 * float(client.timeout):
                 # A slow reader is not asked again: the rule checks decide this step.
                 self.timed_out.add(role)
@@ -4671,7 +4814,7 @@ class Session:
 
     def _apply_extract(self) -> None:
         extracted = self.extract or fallback_extract(self.query)
-        self.attributes = list(extracted.get("key_attrs") or extracted.get("attributes") or [])[:2]
+        self.attributes = list(extracted.get("key_attrs") or extracted.get("attributes") or [])[:1]
         product = str(extracted.get("product") or extracted.get("item") or "")
         category = str(extracted.get("category") or "")
         items = self.plan.get("items") or []
@@ -5042,6 +5185,17 @@ class Session:
             if line.compares and not self.endgame:
                 ids = line.compares[0]
                 return {"op": "compare", "tool": self.compare_tool.name, "ids": ids, "line": line}
+            self._ensure_decided(line)
+            if (
+                line.decide
+                and line.decide.get("action") == "ask"
+                and self.ask_tool
+                and not line.asked
+                and not self._time_low()
+            ):
+                question = self._decide_question(line)
+                if question:
+                    return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
             if self._should_ask(line):
                 question = self._question(line)
                 if question:
@@ -5066,6 +5220,7 @@ class Session:
                         return nxt
             if line.chosen is None and line.paging_done and line.open_at >= len(line.opens):
                 if not self._pending_copy(line):
+                    self._ensure_decided(line)
                     line.chosen = self._choose(line)
             if (
                 self.cart_style == "line"
@@ -5147,6 +5302,7 @@ class Session:
             self.cart_dirty = False
         for line in self.lines:
             if line.chosen is None and line.pool:
+                self._ensure_decided(line)
                 line.chosen = self._choose(line)
         if self._basket_ready():
             for line in self.lines:
@@ -5301,10 +5457,23 @@ class Session:
         """Cart only when no explicit requirement is contradicted. An unseen detail stays open."""
 
         prod = line.chosen
-        if prod is None or not self._can_take(prod, line) or self._reread_blocks(prod, line):
+        if prod is None or self._reread_blocks(prod, line):
             if prod is not None:
                 line.blocked.add(prod.id)
                 prod.confirmed = False
+            return False
+        if prod.id in self.decide_ok:
+            if self._hard_veto(prod, line) or prod.id in line.blocked:
+                line.blocked.add(prod.id)
+                prod.confirmed = False
+                self.decide_ok.discard(prod.id)
+                return False
+            prod.confirmed = True
+            line.final_ids.add(prod.id)
+            return True
+        if not self._can_take(prod, line):
+            line.blocked.add(prod.id)
+            prod.confirmed = False
             return False
         if prod.id not in self.judged:
             # The strongest model reads the listing once. Its objection only moves the
@@ -5657,12 +5826,13 @@ class Session:
         options = [value for value in self._option_values(line) if value not in line.last_keys]
         if len(options) < 2 or not line.pool:
             return False
+        # Ask when the request left the differing property open, or before a stop.
         if stopping or self._vague(line) or self._torn(line) or self._unstated(line):
             return True
         return False
 
     def _acceptable(self, line: Line) -> list[Product]:
-        return [prod for prod in line.pool.values() if prod.stock is not False and self._can_take(prod, line)]
+        return [prod for prod in line.pool.values() if prod.stock is not False and self._soft_take(prod, line)]
 
     def _option_values(self, line: Line) -> list[str]:
         """Two concrete values from records that would each be accepted. The field name is not returned."""
@@ -6210,9 +6380,166 @@ class Session:
             return False
         return True
 
+    def _hard_veto(self, prod: Product, line: Line) -> bool:
+        """Sold out, over the money cap, or an explicit structured contradiction."""
+
+        if prod.stock is False or not enough_stock(prod, line.qty):
+            return True
+        if notes_say_sold_out(prod):
+            return True
+        if not self._affordable(prod, line):
+            return True
+        if requirement_status(prod, line) == "no":
+            return True
+        if field_clash(prod, self.query):
+            return True
+        if self._contradicts(prod, line):
+            return True
+        return False
+
+    def _soft_take(self, prod: Product, line: Line) -> bool:
+        """Fit for decide/ask: silent fields stay open; only hard vetoes block."""
+
+        if prod.id in line.blocked:
+            return False
+        if self._hard_veto(prod, line):
+            return False
+        return self._qualifies(prod, line)
+
+    def _decide_rows(self, line: Line) -> list[dict[str, Any]]:
+        rows: list[dict[str, Any]] = []
+        for prod in self._ranked(line):
+            if prod.anchor and not prod.from_search and not prod.opened:
+                continue
+            rows.append(compact_row(prod))
+            if len(rows) >= 12:
+                break
+        if not rows:
+            for prod in list(line.pool.values())[:12]:
+                rows.append(compact_row(prod))
+        return rows
+
+    def _shopper_replies(self) -> list[str]:
+        found: list[str] = []
+        for turn in self.dialogue[-8:]:
+            if not isinstance(turn, dict):
+                continue
+            obs = turn.get("observation")
+            text = ""
+            if isinstance(obs, dict):
+                for key in ("reply", "message", "text", "content", "said"):
+                    raw = obs.get(key)
+                    if isinstance(raw, str) and raw.strip():
+                        text = raw.strip()
+                        break
+                if not text:
+                    for key, raw in obs.items():
+                        if isinstance(raw, str) and 2 <= len(raw) <= 240 and not raw.startswith("{"):
+                            text = raw.strip()
+                            break
+            if text:
+                found.append(text[:240])
+        return found[-4:]
+
+    def _run_decider(self, line: Line) -> dict[str, Any] | None:
+        rows = self._decide_rows(line)
+        if not rows:
+            return {"action": "decline", "listing_id": None, "quantity": line.qty, "question": None, "reason": "none seen"}
+        payload = {
+            "task": "decide",
+            "request": (self.query or "")[:900],
+            "replies": self._shopper_replies(),
+            "product": line.label,
+            "quantity": line.qty,
+            "money": self.plan.get("budget"),
+            "rows": rows,
+        }
+        messages = [
+            {"role": "system", "content": _GUIDE_DECIDE},
+            {"role": "user", "content": json.dumps(payload, default=str)},
+        ]
+        seen = {row["id"] for row in rows}
+        stocked = {
+            prod.id
+            for prod in line.pool.values()
+            if prod.id in seen and prod.stock is not False and enough_stock(prod, line.qty) and not notes_say_sold_out(prod)
+        }
+        affordable = {
+            prod.id
+            for prod in line.pool.values()
+            if prod.id in seen and self._affordable(prod, line)
+        }
+
+        def accept(data: Any) -> dict[str, Any] | None:
+            content = (message_of(data).get("content") if data else "") or ""
+            parsed = parse_decide(parse_json_blob(content))
+            guarded = guard_decide(parsed, seen, stocked=stocked, affordable=affordable, want_qty=line.qty)
+            if guarded and guarded.get("action") == "buy":
+                prod = line.pool.get(str(guarded.get("listing_id")))
+                if prod is None or self._hard_veto(prod, line):
+                    return None
+            return guarded
+
+        first = self._complete("decide", messages, None, None, lanes=("heavy",))
+        guarded = accept(first)
+        if guarded is not None:
+            return guarded
+        second = self._complete("decide", messages, None, None, lanes=("spare",))
+        return accept(second)
+
+    def _ensure_decided(self, line: Line) -> None:
+        if line.decide_done:
+            return
+        if not line.paging_done or line.open_at < len(line.opens):
+            return
+        if self._pending_copy(line):
+            return
+        line.decide_done = True
+        try:
+            result = self._run_decider(line)
+        except Exception:
+            result = None
+        if result is None:
+            line.decide_fallback = True
+            line.decide = None
+            return
+        line.decide = result
+        line.decide_fallback = False
+        action = result.get("action")
+        reason = str(result.get("reason") or action or "other")[:80]
+        if action == "decline":
+            self.decline_reasons[reason] = self.decline_reasons.get(reason, 0) + 1
+        if action == "ask":
+            self.ask_events += 1
+        if action == "buy" and isinstance(result.get("listing_id"), str):
+            self.decide_ok.add(result["listing_id"])
+
+    def _decide_question(self, line: Line) -> str | None:
+        decided = line.decide or {}
+        raw = decided.get("question") if isinstance(decided, dict) else None
+        if isinstance(raw, str) and raw.strip():
+            text = shopper_text(raw.strip())
+            clipped = clip_text(text, self.ask_param)
+            if clipped:
+                return clipped
+        return self._question(line)
+
     def _choose(self, line: Line) -> Product | None:
         """A stocked listing that is not contradicted. An unverified preference does not veto."""
 
+
+        if line.decide and not line.decide_fallback:
+            action = line.decide.get("action")
+            if action == "buy":
+                pid = line.decide.get("listing_id")
+                prod = line.pool.get(pid) if isinstance(pid, str) else None
+                if prod is not None and prod.id not in line.blocked and not self._hard_veto(prod, line):
+                    return prod
+            elif action == "decline":
+                return None
+            elif action == "ask":
+                # Waiting on a reply; do not lock a pick yet.
+                return None
         ranked = self._ranked(line)
         for prod in ranked:
             if prod.id in line.blocked or prod.stock is False:
@@ -6712,6 +7039,11 @@ class Session:
             line.asked = True
             self.asks_sent += 1
             self._note_reply(line, obs)
+            line.decide = None
+            line.decide_done = False
+            line.decide_fallback = False
+            line.chosen = None
+            self._ensure_decided(line)
             return
         if op == "add":
             self.basket_sent = self.cart_style == "basket"
@@ -7151,8 +7483,11 @@ class Session:
             return
         prod.judged = True
         judged: dict[str, Any] = {}
-        if blobs and self.budget.allow("judge"):
+        if self._hard_veto(prod, line):
+            return
+        if blobs and self.budget.allow("judge") and prod.id not in self.judged:
             judged = self._judge({"kind": "note", "text": blobs[0][:1200], "id": prod.id})
+            self.judged.add(prod.id)
         if not isinstance(judged, dict):
             judged = {}
         prop = judged.get("property") if isinstance(judged.get("property"), str) else None
