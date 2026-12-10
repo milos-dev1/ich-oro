@@ -73,7 +73,7 @@ _ROLE_BUDGET = {
     "final": 2,
     "decide": 4,
     "switch": 2,
-    "fill": 16,
+    "fill": 12,
     "repair": 3,
 }
 
