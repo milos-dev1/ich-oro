@@ -1709,3 +1709,166 @@ def test_chatty_requests_resolve_to_the_item_phrase():
     plain = agent.fallback_extract("I'd love a pair of jeans, slim fit, dark wash, waist 32")
     assert plain["product"] == "jeans"
     assert agent.fallback_extract("I want a size 9 in running shoes, the colour should be grey and the brand Nike")["product"] == "running shoes"
+
+
+def test_decide_silent_attribute_is_not_a_hard_veto():
+    session = _session("I need a blue ceramic mug under 2000")
+    session.plan["budget"] = {"amount": 2000, "scope": "total"}
+    line = _line("ceramic mug", ["blue"])
+    quiet = _product("p-aaaaaaaaaaaa", price=900, title="ceramic mug")
+    match = _product("p-bbbbbbbbbbbb", price=950, color="blue", title="ceramic mug")
+    clash = _product("p-cccccccccccc", price=800, color="red", title="ceramic mug")
+    for prod in (quiet, match, clash):
+        prod.from_search = True
+    line.pool = {quiet.id: quiet, match.id: match, clash.id: clash}
+    session.lines = [line]
+    assert session._hard_veto(quiet, line) is False
+    assert session._soft_take(quiet, line)
+    assert session._hard_veto(clash, line) is True
+    assert session._hard_veto(match, line) is False
+
+
+def test_guard_decide_rejects_unseen_sold_out_and_over_budget():
+    seen = {"p-aaaaaaaaaaaa", "p-bbbbbbbbbbbb", "p-cccccccccccc"}
+    stocked = {"p-aaaaaaaaaaaa", "p-cccccccccccc"}
+    affordable = {"p-aaaaaaaaaaaa", "p-bbbbbbbbbbbb"}
+    assert agent.guard_decide(
+        {"action": "buy", "listing_id": "p-deadbeefdead", "quantity": 1, "question": None, "reason": "x"},
+        seen,
+        stocked=stocked,
+        affordable=affordable,
+        want_qty=1,
+    ) is None
+    assert agent.guard_decide(
+        {"action": "buy", "listing_id": "p-bbbbbbbbbbbb", "quantity": 1, "question": None, "reason": "x"},
+        seen,
+        stocked=stocked,
+        affordable=affordable,
+        want_qty=1,
+    ) is None
+    assert agent.guard_decide(
+        {"action": "buy", "listing_id": "p-cccccccccccc", "quantity": 1, "question": None, "reason": "x"},
+        seen,
+        stocked=stocked,
+        affordable=affordable,
+        want_qty=1,
+    ) is None
+    ok = agent.guard_decide(
+        {"action": "buy", "listing_id": "p-aaaaaaaaaaaa", "quantity": 9, "question": None, "reason": "fit"},
+        seen,
+        stocked=stocked,
+        affordable=affordable,
+        want_qty=1,
+    )
+    assert ok is not None and ok["quantity"] == 1
+    assert agent.guard_decide(
+        {"action": "decline", "listing_id": None, "quantity": 1, "question": None, "reason": "none"},
+        seen,
+        stocked=stocked,
+        affordable=affordable,
+        want_qty=1,
+    )["action"] == "decline"
+
+
+def test_decide_ask_path_emits_a_question(monkeypatch):
+    session = _session(
+        "I need a ceramic mug",
+        [
+            {
+                "name": "a",
+                "description": "Send a message to the shopper and read the reply.",
+                "parameters": {
+                    "type": "object",
+                    "additionalProperties": False,
+                    "required": ["words"],
+                    "properties": {"words": {"type": "string", "minLength": 1, "maxLength": 400}},
+                },
+            }
+        ],
+    )
+    session.plan["message_cap"] = 2
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    blue = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="ceramic mug")
+    red = _product("p-bbbbbbbbbbbb", price=12, hue="red", title="ceramic mug")
+    for prod in (blue, red):
+        prod.from_search = True
+        prod.opened = True
+    line.pool = {blue.id: blue, red.id: red}
+    line.paging_done = True
+    line.opens_ready = True
+    session.lines = [line]
+    session.order_by = time.monotonic() + 500
+
+    class DecideClient:
+        timeout = 40
+        max_retries = 1
+        rate_limit_retry_delay = 0.01
+
+        def post(self, path, json_data=None, **_kw):
+            content = (json_data or {}).get("messages", [{}])[-1].get("content", "")
+            if '"task": "decide"' in content:
+                reply = {
+                    "action": "ask",
+                    "listing_id": None,
+                    "quantity": 1,
+                    "question": "For the ceramic mug, would you prefer blue or red?",
+                    "reason": "two hues",
+                }
+                return {"choices": [{"message": {"content": json.dumps(reply)}}]}
+            return None
+
+    for lane in ("light", "heavy", "spare"):
+        monkeypatch.setitem(agent.CLIENTS, lane, DecideClient())
+    session._ensure_decided(line)
+    assert line.decide is not None and line.decide["action"] == "ask"
+    question = session._decide_question(line)
+    assert question is not None
+    assert "blue" in question and "red" in question
+    assert session.ask_events >= 1
+
+
+class _RateClient:
+    timeout = 40
+    max_retries = 1
+    rate_limit_retry_delay = 0.01
+
+    def __init__(self, lane: str, hits: list[str]):
+        self.lane = lane
+        self.hits = hits
+
+    def post_verbose(self, path, json_data=None, **_kw):
+        self.hits.append(self.lane)
+        if self.lane == "light":
+            return type("R", (), {"data": None, "error": {"kind": "upstream", "status": 429, "body": "slow"}})()
+        return type(
+            "R",
+            (),
+            {
+                "data": {"choices": [{"message": {"content": '{"holds": true}'}}]},
+                "error": None,
+            },
+        )()
+
+    def post(self, path, json_data=None, **_kw):
+        result = self.post_verbose(path, json_data)
+        return result.data
+
+
+def test_rate_limit_moves_to_the_next_lane(monkeypatch):
+    hits: list[str] = []
+    monkeypatch.setitem(agent.CLIENTS, "light", _RateClient("light", hits))
+    monkeypatch.setitem(agent.CLIENTS, "heavy", _RateClient("heavy", hits))
+    monkeypatch.setitem(agent.CLIENTS, "spare", _RateClient("spare", hits))
+    session = _session("I need a ceramic mug")
+    data = session._complete(
+        "fill",
+        [{"role": "user", "content": "{}"}],
+        None,
+        None,
+        lanes=("light", "heavy"),
+    )
+    assert data is not None
+    assert hits == ["light", "heavy"]
+    assert session.lane_calls["light"] == 1
+    assert session.lane_calls["heavy"] == 1
