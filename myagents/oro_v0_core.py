@@ -12,8 +12,7 @@ import json
 import random
 import re
 import time
-from dataclasses import dataclass
-from typing import Any
+from typing import Any, NamedTuple
 
 from src.agent.proxy_client import ProxyClient
 
@@ -371,7 +370,7 @@ ATTR_READ_CONTRACT = (
     "If no attribute names the trait, the title, description, or another field may carry the value; "
     "a bare number with no trait name decides nothing. "
     "A category label may imply kind constraints and must match the item kind. "
-    "Rules about avoiding another listing's value are met unless this record shows that value. "
+    "Rules about avoiding some other product's value are met unless this record shows that value. "
     "Sold-out rows and rows above the money cap never fit."
 )
 
@@ -391,7 +390,7 @@ BASKET_REVIEW_CONTRACT = (
     "A need that the record neither confirms nor contradicts stays open and does not fail the basket. "
     "Fail the basket only when a record states the opposite of a need, shows the wrong kind of product, "
     "or lacks a value that its own fields should carry for a need. "
-    "Needs tagged as taken from another listing are judged against what that other listing says. "
+    "Needs tagged as copied across products are judged against that source product's record. "
     "Stock and money flags come from code and are final. "
     "When the shopper wants the cheapest, most, or least, a listing under OTHER LISTINGS SEEN that fits every need "
     "and wins on that measure is better. A better listing may also be one that avoids a need the planned one breaks. "
@@ -406,8 +405,8 @@ REFUSE_SWEEP_CONTRACT = (
     "for a need its row simply does not mention. "
     "For each item still without a listing, name up to four ids under fits, cheapest first, whose records break no need in force; "
     "a need counts as broken only when the record states the opposite or shows another kind of product. "
-    "Needs tagged as from the shopper or from another listing are firm and are never waved away. "
-    "A need tagged as from the request may go under set_aside only when it plainly belongs to a different item "
+    "Needs tagged as answered by the buyer or copied across products are firm and are never waved away. "
+    "A need tagged as parsed from request text may go under set_aside only when it plainly belongs to a different item "
     "or merely repeats another need; give item, requirement (the need text as listed) and quote "
     "(the exact words of REQUEST that show this). Money, stock and price rules are never set aside. "
     "Under open, name up to six HIT ids worth a full page read when no fit is clear yet. "
@@ -417,26 +416,24 @@ REFUSE_SWEEP_CONTRACT = (
 )
 
 
-@dataclass(frozen=True)
-class NeedRecord:
+class NeedRecord(NamedTuple):
     line_idx: int
     text: str
     origin: str
 
 
-@dataclass(frozen=True)
-class RowSniffVerdict:
+class RowSniffVerdict(NamedTuple):
     met_count: int
     breaks: bool
 
 
 def provenance_tag(origin: str) -> str:
     labels = {
-        "firm_request": "from the request",
-        "shopper_turn": "from the shopper",
-        "cross_listing": "from another listing",
+        "firm_request": "parsed from request text",
+        "shopper_turn": "answered by the buyer",
+        "cross_listing": "copied across products",
     }
-    return labels.get(origin, "from the request")
+    return labels.get(origin, "parsed from request text")
 
 
 def line_force_pairs(line: "Line", line_idx: int = 1) -> list[tuple[int, str]]:
@@ -537,14 +534,14 @@ PROBE_PLAN_CONTRACT = (
     "You select which product attributes a shopping agent should ask about. "
     "Shoppers keep a few unspoken preferences; a question only reveals one when it names "
     "that exact property. Naming a property the shopper does not care about wastes part of a message. "
-    "You receive the request, each item with constraints already settled by the request, and a "
+    "You receive the request, each item with constraints already fixed by the request, and a "
     "numbered list of attribute keys seen on opened listing pages (how often they appear and sample values). "
     "An unspoken preference may use a property that no listed key names. "
     "Order picks as: (1) anything the request itself wants checked with the shopper, "
     "(2) properties the request's story hints at without giving a value, "
     "(3) common buyer-facing keys on that item's opened pages. "
     "Skip identifiers, options/variants, aisle/category names, brand/seller/maker fields, and keys "
-    "whose values are already settled by the request. "
+    "whose values are already fixed by the request. "
     "label is the full plain property name only (no example values). "
     'Choose up to COUNT properties per item, best first. Reply with one JSON object only: '
     '{"ask": [{"item": <item number>, "label": "...", "hint": "short story words or empty"}]}.'
@@ -553,7 +550,7 @@ PROBE_PLAN_CONTRACT = (
 PROBE_HEAR_CONTRACT = (
     "A shopping agent asked the shopper. Read each answer and reply with one JSON object only:\n"
     '{"needs": [{"item": <item number>, "need": "property: constraint", '
-    '"points": true when the value must be read from another listing, else false}], '
+    '"points": true when the value must be copied across products, else false}], '
     '"drop": [{"item": <item number>, "property": "requirement the shopper now gives up"}], '
     '"free": [{"item": <item number>, "property": "..."}], '
     '"crowded": [<question numbers whose answer objects to how many things were asked at once>]}\n'
@@ -575,7 +572,7 @@ _PROBE_SKIP_KEY = re.compile(
 )
 _PROBE_CATCHALL = re.compile(
     r"(?i)^(?!.*\b(?:types?|styles?|kinds?|shapes?)\b).*\b(?:"
-    r"features?|functions?|highlights?|specs?|specifications?|"
+    r"features?|functions?|highlights?|detail(?:s)?|"
     r"descriptions?|includ\w*|accessor\w*|extras?|misc\w*"
     r")\b"
 )
@@ -640,13 +637,13 @@ def lane_keys_v0(
     number: int,
     table: list[tuple[str, str, int, list[str]]],
 ) -> list[str]:
-    """Deterministic probe keys for one line: unsettled first, catch-alls last."""
+    """Deterministic probe keys for one line: open needs first, catch-alls last."""
 
     if number < 1 or number > len(session.lines):
         return []
     line = session.lines[number - 1]
-    settled = {_probe_key_words(split_constraint(m)[0] or m) for m in list(line.musts) + list(line.told)}
-    settled |= {_probe_key_words(m) for m in line.dropped}
+    known = {_probe_key_words(split_constraint(m)[0] or m) for m in list(line.musts) + list(line.told)}
+    known |= {_probe_key_words(m) for m in line.dropped}
     rows = [
         (name, carried, values)
         for label, name, carried, values in table
@@ -658,9 +655,9 @@ def lane_keys_v0(
         name
         for name, _carried, _values in rows
         if not any(
-            settled_name and (_probe_key_words(name) == settled_name or settled_name in _probe_key_words(name))
-            for settled_name in settled
-            if settled_name
+            known_name and (_probe_key_words(name) == known_name or known_name in _probe_key_words(name))
+            for known_name in known
+            if known_name
         )
     ]
     primary = [name for name in every if not _PROBE_CATCHALL.search(name)]
@@ -672,11 +669,11 @@ def plan_probe_lanes(session: "Session", count: int) -> dict[int, list[str]]:
     """Plan ≤count probe properties per line from opened keys + model picks."""
 
     table = key_table_v0(session)
-    settled_lines: list[str] = []
+    known_lines: list[str] = []
     for number, line in enumerate(session.lines, 1):
         live = [m for m in list(line.hard_musts or []) + list(line.musts or []) if m not in line.dropped]
-        settled_lines.append(
-            f"item {number}: {line.label} — already settled: " + ("; ".join(live) if live else "nothing")
+        known_lines.append(
+            f"item {number}: {line.label} — already fixed: " + ("; ".join(live) if live else "nothing")
         )
     listing: list[str] = []
     last = None
@@ -692,7 +689,7 @@ def plan_probe_lanes(session: "Session", count: int) -> dict[int, list[str]]:
         + "\n\nREQUEST:\n"
         + (session.query or "")
         + "\n\nITEMS:\n"
-        + "\n".join(settled_lines)
+        + "\n".join(known_lines)
         + "\n\nATTRIBUTE KEYS SEEN:\n"
         + ("\n".join(listing) if listing else "(no opened attribute pages yet)")
     )
@@ -994,7 +991,7 @@ class ShopperProbe:
                 grew = True
         crowded = bool(heard.get("crowded"))
         if not needs and not crowded and reply and not reply_relaxes(reply):
-            # Lightweight fallback when the hear model is silent but the answer is usable.
+            # Thin fallback when the hear model is silent but the answer is usable.
             value = reply.strip()
             if 1 <= len(value.split()) <= 8 and not fallback_dont_care(value):
                 need = f"{fallback_label}: {value[:80]}"
@@ -7800,7 +7797,13 @@ class Session:
         ]
 
         def order(group: list[Product]) -> list[Product]:
-            fitting = list(group)
+            fitting: list[Product] = []
+            for prod in group:
+                if self._qualifies(prod, line):
+                    fitting.append(prod)
+                elif aisle_covers(prod, line, self.query or "") and self._aisle_ok(prod, line):
+                    # Keep a right-aisle row even when a noun filter missed.
+                    fitting.append(prod)
             sniff_ids = [prod.id for prod in fitting if not (prod.opened and prod.nested)]
             if sniff_ids:
                 self.sniff_rows(line, sniff_ids)
@@ -8072,6 +8075,13 @@ class Session:
         return not self._contradicts(prod, line)
 
     def _contradicts(self, prod: Product, line: Line) -> bool:
+        blob = self._listing_text(prod).lower()
+        reqs: list[str] = []
+        for must in line.hard_musts or line.musts:
+            reqs.extend(word for word in content_words(must) if word not in _PROCESS_WORDS)
+        for word in reqs:
+            if re.search(rf"\b(?:no|not|without|never)\s+{re.escape(word)}\b", blob):
+                return True
         if field_clash(prod, self.query):
             return True
         if self._claim_clash(prod, line):
@@ -8127,6 +8137,29 @@ class Session:
             return False
         if not self._affordable(prod, line):
             return False
+        blob = tokens(self._listing_text(prod))
+        source = line.base_query if phrase_ok(line.base_query) else line.label
+        item_words = [word for word in content_words(source) if word not in _PROCESS_WORDS][:5]
+        if not item_words:
+            item_words = [word for word in content_words(line.label) if word not in _PROCESS_WORDS][:5]
+        if not item_words:
+            return False
+        core = item_words[-1]
+        if not same_word(core, blob):
+            return False
+        if not names_the_kind(prod, core, tokens(line.base_query or "") | tokens(line.label)):
+            return False
+        if self._other_kind(prod, line):
+            return False
+        stated = [
+            word
+            for word in item_words
+            if word == core or same_word(word, tokens(self.query or ""))
+        ]
+        if len(stated) >= 2:
+            overlap = [word for word in stated if same_word(word, blob)]
+            if len(overlap) < 2 and not _title_covered(prod, stated):
+                return False
         if self._contradicts(prod, line):
             return False
         if requirement_status(prod, line) == "no":
@@ -8151,7 +8184,12 @@ class Session:
     def _hard_veto(self, prod: Product, line: Line) -> bool:
         """Sold out, over the money cap, or an explicit structured contradiction."""
 
-        return self._buy_veto_kind(prod, line) is not None
+        if self._buy_veto_kind(prod, line):
+            return True
+        # Text-only negation without a structured field still blocks non-decide paths.
+        if self._contradicts(prod, line) and prod.id not in self.decide_ok:
+            return True
+        return False
 
     def _soft_take(self, prod: Product, line: Line) -> bool:
         """Fit for decide/ask: silent fields stay open; only hard vetoes block."""
