@@ -2630,12 +2630,25 @@ def sanitize_musts(musts: list[str], request: str, limit: int = 3) -> list[str]:
     for raw in musts:
         if not isinstance(raw, str) or not raw.strip():
             continue
-        words = [
-            word
-            for word in content_words(raw)
-            if word not in _PROCESS_WORDS and word not in _STORY_WORDS and word not in _NOISE
-        ][:4]
-        if not words or len(words) > 4:
+        prop, value = split_constraint(raw)
+        # Prefer the value side of a named need; slot names alone are not needs.
+        target = value if ":" in str(raw) and value else raw
+        words = []
+        for word in _WORD.findall(str(target).lower()):
+            if word.isdigit():
+                words.append(word)
+                continue
+            if (
+                len(word) >= 2
+                and word not in _PROCESS_WORDS
+                and word not in _STORY_WORDS
+                and word not in _NOISE
+                and word not in _ATTR_SLOT_WORDS
+            ):
+                words.append(word)
+            if len(words) >= 4:
+                break
+        if not words:
             continue
         if not any(same_word(word, heard) for word in words):
             continue
@@ -6261,10 +6274,19 @@ class Session:
         prior = list(line.opens)
         if not self.inspect:
             return
-        ids = [prod.id for prod in self._finalists(line, 6)]
+        want = 5 if len(self.lines) <= 1 else 2
+        finalists = self._finalists(line, want)
+        ids = [prod.id for prod in finalists if not prod.opened]
+        if len(ids) < want:
+            for prod in finalists:
+                if prod.id not in ids:
+                    ids.append(prod.id)
+                if len(ids) >= want:
+                    break
         chosen = self._choose(line)
         if chosen and chosen.id not in ids:
             ids.append(chosen.id)
+        ids = ids[:want]
         opens: list[tuple[str, str]] = []
         for index, pid in enumerate(ids):
             tools = self.inspect if index == 0 else self.inspect[:1]
@@ -6285,24 +6307,42 @@ class Session:
             return False
         return True
 
-    def _finalists(self, line: Line, limit: int = 6) -> list[Product]:
+    def _finalists(self, line: Line, limit: int | None = None) -> list[Product]:
         """Top candidates to open before deciding: right aisle, in stock, under the cap, name overlap."""
 
+        if limit is None:
+            limit = 5 if len(self.lines) <= 1 else 2
         pool = [prod for prod in line.pool.values() if prod.from_search or not prod.anchor]
-        scored: list[tuple[tuple[Any, ...], Product]] = []
-        for prod in pool:
+        # Prefer the same order the decider will see: ranked soft takes first.
+        ranked = [prod for prod in self._ranked(line) if prod in pool or prod.id in line.pool]
+        picked: list[Product] = []
+        for prod in ranked:
             if prod.stock is False or notes_say_sold_out(prod) or not enough_stock(prod, line.qty):
                 continue
             if not self._affordable(prod, line):
                 continue
-            if not self._aisle_ok(prod, line):
+            if prod not in picked:
+                picked.append(prod)
+            if len(picked) >= limit:
+                return picked
+        scored: list[tuple[tuple[Any, ...], Product]] = []
+        for prod in pool:
+            if prod.id in {p.id for p in picked}:
                 continue
+            if prod.stock is False or notes_say_sold_out(prod) or not enough_stock(prod, line.qty):
+                continue
+            if not self._affordable(prod, line):
+                continue
+            audience = 1 if aisle_audience_veto(prod, self.query or "") else 0
             aisle_hit = 0 if aisle_covers(prod, line, self.query or "") else 1
             scored.append(
                 (
                     (
+                        audience,
                         aisle_hit,
+                        -confirmed_needs(prod, line),
                         -name_overlap(prod, line),
+                        -self._match_score(prod, line),
                         prod.price is None,
                         prod.price if prod.price is not None else 10**12,
                         prod.id,
@@ -6311,13 +6351,21 @@ class Session:
                 )
             )
         scored.sort(key=lambda item: item[0])
-        return [prod for _key, prod in scored[:limit]]
+        for _key, prod in scored:
+            picked.append(prod)
+            if len(picked) >= limit:
+                break
+        return picked
 
     def _queue_extra_opens(self, line: Line, limit: int = 3) -> int:
         """Open a few more unread rows. Returns how many were queued."""
 
         if not self.inspect or self._time_low():
             return 0
+        if self.max_steps - self.step <= 12:
+            return 0
+        if len(self.lines) > 1:
+            limit = min(limit, 2)
         queued = {pid for _, pid in line.opens}
         added = 0
         for prod in self._finalists(line, 8):
@@ -6335,7 +6383,7 @@ class Session:
 
         if not self.inspect or self.endgame or self._time_low() or not line.opens_ready:
             return
-        room = 9 if self.strict else 5
+        room = (4 if self.strict else 2) if len(self.lines) > 1 else (9 if self.strict else 5)
         if line.open_at < len(line.opens) or line.extra_opens >= room or self.max_steps - self.step <= 10:
             return
         stated = bool(line.hard_musts or line.musts or self._live_hints(line))
@@ -6407,12 +6455,9 @@ class Session:
         def order(group: list[Product]) -> list[Product]:
             fitting: list[Product] = []
             for prod in group:
-                if not self._aisle_ok(prod, line):
-                    self._note_drop("aisle_audience")
-                    continue
                 if self._qualifies(prod, line):
                     fitting.append(prod)
-                elif aisle_covers(prod, line, self.query or ""):
+                elif aisle_covers(prod, line, self.query or "") and self._aisle_ok(prod, line):
                     # Keep a right-aisle row even when a noun filter missed.
                     fitting.append(prod)
                 else:
@@ -6434,6 +6479,8 @@ class Session:
                 return 0 if core and same_word(core, head) else 1
 
             def aisle_rank(prod: Product) -> int:
+                if aisle_audience_veto(prod, self.query or ""):
+                    return 2
                 return 0 if aisle_covers(prod, line, self.query or "") else 1
 
             # Aisle cover first, then shown needs, then name overlap and price.
@@ -7324,16 +7371,19 @@ class Session:
             elif action == "ask":
                 return None
         if line.decide_fallback:
-            # No silent first-ranked fallback after a failed decide call.
-            verified = self._best_verified(line)
-            if verified is not None:
-                return verified
-            verified = self._best_verified(line, require_all_shown=False)
-            if verified is not None and needs_positively_shown(verified, line):
-                return verified
-            return None
+            # Model never answered: walk ranked like a normal pick. Not a decline override.
+            pass
         ranked = self._ranked(line)
-        for prod in ranked:
+        plain = [
+            prod
+            for prod in ranked
+            if prod.id not in line.blocked
+            and prod.id not in line.decide_exclude
+            and prod.stock is not False
+            and not aisle_audience_veto(prod, self.query or "")
+        ]
+        walk = plain if plain else ranked
+        for prod in walk:
             if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
                 continue
             if requirement_status(prod, line) == "no":
@@ -7343,7 +7393,7 @@ class Session:
             if not self._strict_ok(prod, line):
                 continue
             return prod
-        return None
+        return self._best_soft(line)
 
     def _any_match(self, line: Line) -> Product | None:
         """A stocked listing from the line, used after a price note."""
@@ -7992,10 +8042,14 @@ class Session:
             nxt = self._hint_query(line) or None
             line.hint_tries += 1
         if nxt is None:
+            attrs = list(self.attributes)
+            for must in list(line.hard_musts or line.musts) + list(line.hints):
+                if must and must not in attrs:
+                    attrs.append(must)
             nxt = follow_up_query(
                 line.base_query or line.label,
                 list(line.phrasing_tried),
-                self.attributes,
+                attrs[:4],
                 line.synonym,
                 line.category,
             )

@@ -2096,7 +2096,7 @@ def test_aisle_audience_veto_blocks_wrong_aisle():
     assert session._aisle_ok(bad, line) is False
     ranked = session._ranked(line)
     assert ok in ranked
-    assert bad not in ranked
+    assert ranked[0] is ok
 
 
 def test_veto_logging_on_buy_block():
