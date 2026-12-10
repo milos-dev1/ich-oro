@@ -281,7 +281,8 @@ def test_alternate_wording_and_a_second_page():
     assert options[0] == "notebook"
     assert "laptop" in options
     assert agent.page_further(1, "tok")
-    assert agent.page_further(2, "tok") is False
+    assert agent.page_further(2, "tok")
+    assert agent.page_further(3, "tok") is False
     assert agent.page_further(1, None) is False
 
 
@@ -1570,7 +1571,7 @@ def test_query_ladder_order():
     assert agent.phrase_anchored("clothing", "evening dress", None)
     assert not agent.phrase_anchored("furniture", "evening dress", None)
     given = agent.build_queries("evening dress", [], None, "apparel")
-    assert given[-1] == "apparel"
+    assert given[0] == "apparel"
 
 
 def test_question_names_the_product_and_skips_an_invalid_slot():
@@ -1874,16 +1875,20 @@ def test_rate_limit_moves_to_the_next_lane(monkeypatch):
     assert session.lane_calls["heavy"] == 1
 
 
-def test_decline_is_overridden_when_a_silent_row_still_fits():
+def test_decline_override_refuses_unverified_buy():
     session = _session("I need a blue ceramic mug under 5000")
     session.plan["budget"] = {"amount": 5000, "scope": "total"}
     line = _line("ceramic mug", ["blue"])
-    quiet = _product("p-aaaaaaaaaaaa", price=900, title="ceramic mug")
-    clash = _product("p-bbbbbbbbbbbb", price=800, color="red", title="ceramic mug")
+    line.category = "drinkware"
+    quiet = _product("p-aaaaaaaaaaaa", price=900, title="ceramic mug", aisle="drinkware")
+    quiet.aisle = "drinkware"
+    clash = _product("p-bbbbbbbbbbbb", price=800, color="red", title="ceramic mug", aisle="drinkware")
+    clash.aisle = "drinkware"
     for prod in (quiet, clash):
         prod.from_search = True
     line.pool = {quiet.id: quiet, clash.id: clash}
     session.lines = [line]
+    line.decide_rerun = 1  # already used the open/re-run slot
     out = session._normalize_decide(
         line,
         {
@@ -1900,8 +1905,55 @@ def test_decline_is_overridden_when_a_silent_row_still_fits():
         {quiet.id, clash.id},
     )
     assert out is not None
-    assert out["action"] == "buy"
-    assert out["listing_id"] == quiet.id
+    assert out["action"] == "decline"
+    assert session.decline_overrides == 0
+
+
+def test_decline_override_buys_when_every_need_is_shown():
+    session = _session("I need a blue ceramic mug under 5000")
+    session.plan["budget"] = {"amount": 5000, "scope": "total"}
+    line = _line("ceramic mug", ["blue"])
+    line.category = "drinkware"
+    shown = _product("p-aaaaaaaaaaaa", price=900, color="blue", title="ceramic mug", aisle="drinkware")
+    shown.aisle = "drinkware"
+    shown.from_search = True
+    line.pool = {shown.id: shown}
+    session.lines = [line]
+    out = session._normalize_decide(
+        line,
+        {
+            "action": "decline",
+            "listing_id": None,
+            "quantity": 1,
+            "question": None,
+            "reason": "model declined",
+            "rejections": [
+                {"listing_id": shown.id, "reason_kind": "contradiction", "requirement": "blue"},
+            ],
+        },
+        {shown.id},
+    )
+    # Decider rejected the row, so override must not buy it.
+    # Rerun slot may return None while opens are queued.
+    assert out is None or out.get("action") == "decline"
+    assert session.decline_overrides == 0
+    line.decide_rerun = 1
+    # Without that rejection, a verified row may override.
+    out2 = session._normalize_decide(
+        line,
+        {
+            "action": "decline",
+            "listing_id": None,
+            "quantity": 1,
+            "question": None,
+            "reason": "model declined",
+            "rejections": [],
+        },
+        {shown.id},
+    )
+    assert out2 is not None
+    assert out2["action"] == "buy"
+    assert out2["listing_id"] == shown.id
     assert session.decline_overrides == 1
 
 
@@ -1917,6 +1969,7 @@ def test_decline_is_kept_when_every_row_is_blocked():
         prod.from_search = True
     line.pool = {sold.id: sold, dear.id: dear, clash.id: clash}
     session.lines = [line]
+    line.decide_rerun = 1
     out = session._normalize_decide(
         line,
         {
@@ -1970,3 +2023,181 @@ def test_question_when_rows_differ_on_an_open_generic_trait():
     assert question is not None
     assert "blue" in question and "red" in question
     assert "hue" not in question.lower()
+
+def test_compact_row_keeps_name_and_marks_unknown_detail():
+    prod = _product("p-aaaaaaaaaaaa", price=12, title="Forest Hiking Boots Wide", aisle="footwear boots", color="green")
+    prod.aisle = "footwear boots"
+    prod.name = "Forest Hiking Boots Wide"
+    prod.opened = False
+    row = agent.compact_row(prod, needs=["green"], within_cap=True, request="green hiking boots")
+    assert row["name"] == "Forest Hiking Boots Wide"
+    assert row["aisle"] == "footwear boots"
+    assert row["name"] != row["aisle"]
+    assert row["detail"] == "unknown"
+    assert row["in_stock"] is True
+    assert row["within_cap"] is True
+    prod.opened = True
+    assert agent.compact_row(prod, needs=["green"], within_cap=False)["detail"] == "known"
+    assert agent.compact_row(prod, needs=["green"], within_cap=False)["within_cap"] is False
+
+
+def test_finalists_open_before_decide():
+    tools = [
+        {
+            "name": "look",
+            "description": "Open one listing record.",
+            "parameters": {
+                "type": "object",
+                "additionalProperties": False,
+                "required": ["id"],
+                "properties": {"id": {"type": "string"}},
+            },
+        }
+    ]
+    session = _session("I need a ceramic mug", tools)
+    session.plan["budget"] = None
+    session.inspect = [
+        agent.Tool(
+            "look",
+            "Open one listing record.",
+            tools[0]["parameters"],
+        )
+    ]
+    line = _line("ceramic mug")
+    line.category = "drinkware"
+    line.paging_done = True
+    for i, price in enumerate((9, 10, 11, 12, 13, 14, 15)):
+        pid = "p-" + f"{i + 10:012x}"
+        prod = _product(pid, price=price, title="ceramic mug", aisle="drinkware")
+        prod.aisle = "drinkware"
+        prod.from_search = True
+        line.pool[prod.id] = prod
+    session.lines = [line]
+    session._queue_opens(line)
+    opened_ids = [pid for _, pid in line.opens]
+    assert 5 <= len(set(opened_ids)) <= 8
+
+
+def test_aisle_audience_veto_blocks_wrong_aisle():
+    session = _session("I need ceramic mugs")
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    line.category = "drinkware"
+    ok = _product("p-aaaaaaaaaaaa", price=10, title="ceramic mug", aisle="drinkware")
+    ok.aisle = "drinkware"
+    bad = _product("p-bbbbbbbbbbbb", price=8, title="ceramic mug", aisle="kids drinkware")
+    bad.aisle = "kids drinkware"
+    for prod in (ok, bad):
+        prod.from_search = True
+    line.pool = {ok.id: ok, bad.id: bad}
+    session.lines = [line]
+    assert agent.aisle_audience_veto(bad, session.query) is True
+    assert agent.aisle_audience_veto(ok, session.query) is False
+    assert session._aisle_ok(bad, line) is False
+    ranked = session._ranked(line)
+    assert ok in ranked
+    assert bad not in ranked
+
+
+def test_veto_logging_on_buy_block():
+    session = _session("I need a blue ceramic mug under 1000")
+    session.plan["budget"] = {"amount": 1000, "scope": "total"}
+    line = _line("ceramic mug", ["blue"])
+    sold = _product("p-aaaaaaaaaaaa", price=500, color="blue", title="ceramic mug")
+    sold.stock = False
+    sold.from_search = True
+    line.pool = {sold.id: sold}
+    line.chosen = sold
+    session.lines = [line]
+    session.decide_ok.add(sold.id)
+    assert session._final_pass(line) is False
+    assert session.veto_counts.get("out_of_stock", 0) >= 1
+
+
+def test_code_disproved_rejection_is_dropped():
+    session = _session("I need a ceramic mug under 5000")
+    session.plan["budget"] = {"amount": 5000, "scope": "total"}
+    line = _line("ceramic mug")
+    prod = _product("p-aaaaaaaaaaaa", price=900, title="ceramic mug")
+    prod.from_search = True
+    line.pool = {prod.id: prod}
+    session.lines = [line]
+    guarded = {
+        "action": "decline",
+        "listing_id": None,
+        "quantity": 1,
+        "question": None,
+        "reason": "over",
+        "rejections": [
+            {"listing_id": prod.id, "reason_kind": "over_cap", "requirement": "5000"},
+        ],
+    }
+    kept = session._filter_rejections(line, guarded)
+    assert kept == []
+
+
+def test_question_values_must_be_sane_words():
+    assert agent.sane_option_value("blue") is True
+    assert agent.sane_option_value("A") is False
+    assert agent.sane_option_value("9") is False
+    assert agent.sane_option_value("ab") is False
+    session = _session("I need a ceramic mug")
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    a = _product("p-aaaaaaaaaaaa", price=10, hue="A", title="ceramic mug")
+    b = _product("p-bbbbbbbbbbbb", price=12, hue="B", title="ceramic mug")
+    for prod in (a, b):
+        prod.from_search = True
+        prod.opened = True
+    line.pool = {a.id: a, b.id: b}
+    session.lines = [line]
+    assert session._option_values(line) == []
+    assert session._question(line) is None
+
+
+def test_no_preference_reply_buys_best_verified_row():
+    session = _session("I need a ceramic mug")
+    session.plan["budget"] = None
+    line = _line("ceramic mug")
+    line.category = "drinkware"
+    cheap = _product("p-aaaaaaaaaaaa", price=10, hue="blue", title="ceramic mug", aisle="drinkware")
+    dear = _product("p-bbbbbbbbbbbb", price=40, hue="red", title="ceramic mug", aisle="drinkware")
+    for prod in (cheap, dear):
+        prod.aisle = "drinkware"
+        prod.from_search = True
+        prod.opened = True
+    line.pool = {cheap.id: cheap, dear.id: dear}
+    line.option_values = ["blue", "red"]
+    line.last_keys = ["hue"]
+    session.lines = [line]
+    session._relax_asked(line)
+    assert line.decide is not None
+    assert line.decide["action"] == "buy"
+    assert line.decide["listing_id"] == cheap.id
+    assert line.chosen is cheap
+
+
+def test_category_phrasing_leads_query_options():
+    options = agent.query_options("ceramic mug", ["blue"], None, "drinkware")
+    assert options
+    assert "drinkware" in options[0]
+
+
+def test_decide_rows_keep_aisle_match_and_send_at_least_two():
+    session = _session("I need drinkware ceramic mugs")
+    session.plan["budget"] = None
+    line = _line("mug", [])
+    line.category = "drinkware"
+    a = _product("p-aaaaaaaaaaaa", price=10, title="stone cup", aisle="drinkware")
+    a.aisle = "drinkware"
+    a.tokens |= agent.tokens("drinkware")
+    b = _product("p-bbbbbbbbbbbb", price=12, title="stone cup", aisle="drinkware")
+    b.aisle = "drinkware"
+    b.tokens |= agent.tokens("drinkware")
+    for prod in (a, b):
+        prod.from_search = True
+    line.pool = {a.id: a, b.id: b}
+    session.lines = [line]
+    rows = session._decide_rows(line)
+    assert len(rows) >= 2
+
