@@ -1554,7 +1554,14 @@ def test_query_ladder_order():
     for text in ladder + plain + single:
         assert agent.query_ok(text)
     assert not agent.query_ok("toe style")
-    assert not agent.query_ok("evening")
+    assert agent.product_phrase("evening") == ""
+    assert agent.product_phrase("evening", loose=True) == "evening"
+    plan = agent.parse_plan(
+        {"items": [{"label": "Formal", "queries": ["Formal"], "qty": 1}]},
+        "Do you carry formal watches? I want a dressy watch for a wedding.",
+    )
+    assert plan["items"][0]["label"] == "Formal"
+    assert [q.lower() for q in plan["items"][0]["queries"]] == ["formal"]
     assert agent.follow_up_query("evening dress", ["evening dress"], [], None) == "dress"
     assert agent.follow_up_query("evening dress", ["evening dress", "dress"], [], None) == "clothing"
     assert agent.follow_up_query("evening dress", ["evening dress", "dress", "clothing"], [], None) is None

@@ -2900,7 +2900,7 @@ def _trim_product(kept: list[str]) -> list[str]:
     return kept
 
 
-def product_phrase(text: Any, request: str = "") -> str:
+def product_phrase(text: Any, request: str = "", loose: bool = False) -> str:
     """A short item noun phrase from loose words, or an empty string when the words are not one."""
 
     if not isinstance(text, str) or not text.strip():
@@ -2926,7 +2926,7 @@ def product_phrase(text: Any, request: str = "") -> str:
         head = kept[-1]
         if head in _EDGE_SLOTS or head in _RUN_CUT:
             continue
-        if all(word in _PART_WORDS or word in _EDGE_SLOTS for word in kept):
+        if not loose and all(word in _PART_WORDS or word in _EDGE_SLOTS for word in kept):
             continue
         if heard and not any(same_word(word, heard) for word in kept):
             continue
@@ -2935,15 +2935,13 @@ def product_phrase(text: Any, request: str = "") -> str:
 
 
 def query_ok(text: str) -> bool:
-    """False for a wording whose last word is a slot name or a setting, or a lone modifier."""
+    """False for a wording whose last word is a slot name or a setting."""
 
     parts = [word for word in content_words(text) if word not in _PROCESS_WORDS]
     if not parts:
         return False
     head = parts[-1]
-    if head in _EDGE_SLOTS or head in _RUN_CUT:
-        return False
-    return not (len(parts) == 1 and head in _PART_WORDS)
+    return head not in _EDGE_SLOTS and head not in _RUN_CUT
 
 
 def _product_runs(text: str) -> list[tuple[list[str], bool, bool]]:
@@ -3708,7 +3706,7 @@ def parse_plan(obj: Any, query: str, product: str = "", trusted: bool = False) -
         cap = 3
     if not from_wishes and len(items) == 1:
         anchor_label = str(items[0].get("label") or "")
-        label_valid = bool(product_phrase(anchor_label))
+        label_valid = bool(product_phrase(anchor_label, loose=True))
         if trusted or not label_valid:
             extracted_item = product or str(fallback_extract(query).get("item") or "")
         else:
@@ -4680,7 +4678,7 @@ class Session:
         if len(items) == 1 and product:
             row = items[0]
             label = str(row.get("label") or "")
-            keep_label = not extracted.get("from_model") and bool(product_phrase(label))
+            keep_label = not extracted.get("from_model") and bool(product_phrase(label, loose=True))
             if not keep_label:
                 queries = build_queries(product, self.attributes, extracted.get("synonym"), category)
                 if queries:
@@ -5916,7 +5914,8 @@ class Session:
         return words[-1] if words else None
 
     def _need(self, line: Line) -> set[str]:
-        blob = " ".join([line.label, *line.queries, *line.musts])
+        spoken = [query for query in line.queries if not self._is_wider(line, query)]
+        blob = " ".join([line.label, *spoken, *line.musts])
         return {token for token in tokens(blob) if token not in _NOISE and len(token) >= 3}
 
     def _match_score(self, prod: Product, line: Line) -> int:
