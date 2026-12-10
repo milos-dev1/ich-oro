@@ -65,6 +65,8 @@ _LANE_ORDER = {
     "repair": ("light",),
     "probe_plan": ("heavy", "light", "spare"),
     "probe_hear": ("heavy", "light"),
+    "review": ("light",),
+    "sweep": ("light",),
 }
 _CALL_CAP = 40
 _DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
@@ -80,6 +82,8 @@ _ROLE_BUDGET = {
     "repair": 3,
     "probe_plan": 1,
     "probe_hear": 3,
+    "review": 4,
+    "sweep": 3,
 }
 
 _ID_EXACT = re.compile(r"p-[0-9a-fA-F]{6,}\Z")
@@ -379,6 +383,37 @@ ROW_SNIFF_CONTRACT = (
     "Silence on a requirement is neither met nor broken; do not judge price, stock, or budget here. "
     "Omit rows that neither break nor meet anything. "
     'Return one JSON object only: {"breaks": [ids], "met": {"<id>": <count of requirements visibly met>}}.'
+)
+
+BASKET_REVIEW_CONTRACT = (
+    "You are the final reader before checkout. Decide whether the planned basket really serves the shopper. "
+    "Judge every planned listing from its FULL record, at the planned quantity, against the needs in force for its item. "
+    "A need that the record neither confirms nor contradicts stays open and does not fail the basket. "
+    "Fail the basket only when a record states the opposite of a need, shows the wrong kind of product, "
+    "or lacks a value that its own fields should carry for a need. "
+    "Needs tagged as taken from another listing are judged against what that other listing says. "
+    "Stock and money flags come from code and are final. "
+    "When the shopper wants the cheapest, most, or least, a listing under OTHER LISTINGS SEEN that fits every need "
+    "and wins on that measure is better. A better listing may also be one that avoids a need the planned one breaks. "
+    "Use ok true whenever you are unsure. "
+    'Reply with one JSON object only: {"ok": true|false, "problems": ["short reason"], '
+    '"bad": [ids of planned listings that fail], "better": [ids from OTHER LISTINGS SEEN, best first]}.'
+)
+
+REFUSE_SWEEP_CONTRACT = (
+    "The shopper is about to be told that nothing in the store fits. Before that happens, look for a listing that does. "
+    "Records marked FULL are complete pages. Records marked HIT are search rows only, so a HIT is never failed "
+    "for a need its row simply does not mention. "
+    "For each item still without a listing, name up to four ids under fits, cheapest first, whose records break no need in force; "
+    "a need counts as broken only when the record states the opposite or shows another kind of product. "
+    "Needs tagged as from the shopper or from another listing are firm and are never waved away. "
+    "A need tagged as from the request may go under set_aside only when it plainly belongs to a different item "
+    "or merely repeats another need; give item, requirement (the need text as listed) and quote "
+    "(the exact words of REQUEST that show this). Money, stock and price rules are never set aside. "
+    "Under open, name up to six HIT ids worth a full page read when no fit is clear yet. "
+    'Reply with one JSON object only: {"fits": {"<item number>": [ids]}, '
+    '"set_aside": [{"item": <number>, "requirement": "...", "quote": "..."}], "open": [ids], "reason": "short"}. '
+    "For a single-item request use item number 1."
 )
 
 
@@ -5173,6 +5208,17 @@ class Session:
         self.set_asides = 0
         self.better_switches = 0
         self.plan_version = 0
+        self.basket_review_key = ""
+        self.basket_verdicts: dict[str, bool] = {}
+        self.basket_switched: set[str] = set()
+        self.review_rejected: set[str] = set()
+        self.review_picks: list[str] = []
+        self.refuse_candidates: list[str] = []
+        self.refuse_sweep_marks: set[str] = set()
+        self.refuse_open_rounds = 0
+        self.sweep_adopted: set[str] = set()
+        self.sweep_trusted: set[str] = set()
+        self._replan_depth = 0
         self.shopper_probe = ShopperProbe(self)
         self._bind_pointers()
 
@@ -6244,31 +6290,36 @@ class Session:
         if swap is not None:
             return swap
         if self._ready_to_buy():
-            # GRAFT:BASKET_REVIEW — pre-buy basket review (Part B worker)
+            if not self._buy_cleared():
+                return self._replan()
             mode = self._finish_value("buy") if self.finish_tool and self.buy_tool is self.finish_tool else None
             if self.finish_tool and self.buy_tool is self.finish_tool and mode is None and self._needs_finish_enum():
                 return None
             note = self._sentence("buy")
             return {"op": "buy", "tool": self.buy_tool.name, "mode": mode, "note": note, "text": note}
         if self._ready_to_decline():
+            if self._sweep_gate():
+                return self._replan()
             question = self._stop_question()
             if question is not None:
                 return question
-            # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
             return self._decline_intent()
         if self.endgame:
             for line in self.lines:
                 if line.pool and line.chosen is None:
                     line.chosen = self._choose(line)
             if any(line.held for line in self.lines) and self.buy_tool and not self.buy_blocked:
+                if not self._buy_cleared():
+                    return self._replan()
                 mode = self._finish_value("buy") if self.buy_tool is self.finish_tool else None
                 note = self._sentence("buy")
                 return {"op": "buy", "tool": self.buy_tool.name, "mode": mode, "note": note, "text": note}
             if self._all_paged() and self._may_decline():
+                if self._sweep_gate():
+                    return self._replan()
                 question = self._stop_question()
                 if question is not None:
                     return question
-                # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
                 return self._decline_intent()
         pending = self._pending_search()
         if pending is not None:
@@ -6337,21 +6388,26 @@ class Session:
             line.held and line.chosen and (line.chosen.id in self.recover_ids or self._qualifies(line.chosen, line))
             for line in self.lines
         ):
-            # GRAFT:BASKET_REVIEW — pre-buy basket review (Part B worker)
-            bought = self._buy_intent()
-            if bought is not None:
-                return bought
+            if self._buy_cleared():
+                bought = self._buy_intent()
+                if bought is not None:
+                    return bought
+            else:
+                repair = self._remove_repair()
+                if repair is not None:
+                    return repair
         if self.buy_tool is None:
             zero = self._next_zero()
             if zero is not None and zero.name not in self.terminal_tried:
                 return {"op": "probe", "tool": zero.name}
+        if self._sweep_gate():
+            return self._replan(closing=True)
         question = self._stop_question()
         if question is not None:
             return question
         rescued = self._rescue_intent()
         if rescued is not None:
             return rescued
-        # GRAFT:REFUSE_SWEEP — last-chance sweep before decline (Part B worker)
         return self._decline_intent()
 
     def _rescue_intent(self) -> dict[str, Any] | None:
@@ -6450,6 +6506,8 @@ class Session:
             return False
         if prod.id in self.decide_ok:
             kind = self._buy_veto_kind(prod, line)
+            if kind == "contradiction" and prod.id in self.sweep_trusted:
+                kind = None
             if kind or prod.id in line.blocked:
                 if kind:
                     self._log_veto(kind, prod)
@@ -6724,6 +6782,499 @@ class Session:
                 continue
             return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
         return None
+
+    def _replan(self, closing: bool = False) -> dict[str, Any] | None:
+        if self._replan_depth >= 2:
+            return None
+        self._replan_depth += 1
+        try:
+            return self._close_intent() if closing else self._plan()
+        finally:
+            self._replan_depth -= 1
+
+    @staticmethod
+    def _as_list(value: Any) -> list[Any]:
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str) and value.strip():
+            return [value]
+        return []
+
+    def _ask_json(self, role: str, contract: str, body: str, lanes: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+        data = self._complete(
+            role,
+            [{"role": "system", "content": contract}, {"role": "user", "content": body}],
+            None,
+            None,
+            lanes,
+        )
+        content = (message_of(data).get("content") if data else "") or ""
+        parsed = parse_json_blob(content)
+        return parsed if isinstance(parsed, dict) else None
+
+    def _listing_record(self, prod: Product, line: Line, limit: int = 1100) -> str:
+        fields: dict[str, str] = {}
+        for key, value in {**prod.shorts, **prod.nested}.items():
+            if isinstance(value, str) and value.strip() and not _nullish(value):
+                fields[str(key)[:40]] = value.strip()[:80]
+            if len(fields) >= 28:
+                break
+        body: dict[str, Any] = {
+            "id": prod.id,
+            "price": prod.price,
+            "in_stock": prod.stock is not False and not notes_say_sold_out(prod),
+            "within_cap": bool(self._affordable(prod, line)),
+            "fields": fields,
+        }
+        prose = " ".join(text for text in prod.texts if isinstance(text, str))[:240]
+        if prose:
+            body["text"] = prose
+        return json.dumps(body, default=str)[:limit]
+
+    def _pick_unusable(self, prod: Product, line: Line) -> bool:
+        """Stock, money, and structured field clash are decided by code, never by a reader."""
+
+        if prod.id in line.blocked or prod.id in self.review_rejected:
+            return True
+        return self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash")
+
+    def _trust_pick(self, line: Line, prod: Product, why: str) -> None:
+        line.blocked.discard(prod.id)
+        line.decide_exclude.discard(prod.id)
+        self.decide_ok.add(prod.id)
+        self.recover_ids.add(prod.id)
+        self.sweep_trusted.add(prod.id)
+        line.decide = self._buy_from_prod(line, prod, why)
+        line.decide_done = True
+        line.decide_fallback = False
+
+    def _install_pick(self, line: Line, prod: Product) -> None:
+        old = line.chosen
+        if old is not None and old.id == prod.id:
+            return
+        self._trust_pick(line, prod, "second reader pick")
+        if old is not None and (line.held or self.cart.get(old.id, 0) > 0):
+            line.swap_to = prod
+            line.swap_phase = "remove"
+            line.held = True
+            line.chosen = old
+            return
+        line.chosen = prod
+        line.held = False
+
+    def _pinned_pick(self, line: Line) -> Product | None:
+        for pid in list(self.review_picks) + list(self.refuse_candidates):
+            prod = line.pool.get(pid)
+            if prod is None or prod.id in line.blocked or prod.id in self.review_rejected:
+                continue
+            if self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash"):
+                continue
+            return prod
+        return None
+
+    def _cart_repairable(self) -> bool:
+        if self.cart_tool is None:
+            return False
+        return self.cart_style == "basket" or self._remove_verb() is not None
+
+    def _basket_prompt(self, picks: list[tuple[int, Line]]) -> str:
+        planned = "\n".join(
+            f"item {number}: {line.chosen.id} x{line.qty}" for number, line in picks if line.chosen is not None
+        )
+        records: list[str] = []
+        notes: list[str] = []
+        for number, line in picks:
+            prod = line.chosen
+            if prod is None:
+                continue
+            records.append(f"item {number} FULL {self._listing_record(prod, line)}")
+            kind = self._buy_veto_kind(prod, line)
+            if kind:
+                notes.append(f"{prod.id}: code reports {kind}")
+        chosen_ids = {line.chosen.id for _n, line in picks if line.chosen is not None}
+        others: list[str] = []
+        for number, line in picks:
+            seen = 0
+            for prod in list(line.pool.values())[::-1]:
+                if prod.id in chosen_ids or prod.id in self.review_rejected or prod.id in line.blocked:
+                    continue
+                if prod.stock is False or not self._affordable(prod, line) or (prod.anchor and not prod.from_search):
+                    continue
+                if not prod.opened and seen >= 3:
+                    continue
+                others.append(f"item {number} {'FULL' if prod.opened else 'HIT'} {self._listing_record(prod, line, 520)}")
+                seen += 1
+                if seen >= 6:
+                    break
+        text = (
+            f"{ATTR_READ_CONTRACT}\n\nREQUEST:\n{(self.query or '')[:1500]}\n\n"
+            f"NEEDS IN FORCE (tags show the source of each need):\n{format_force_ledger(self, tags=True)}\n\n"
+            f"PLANNED BASKET:\n{planned}\n\nFULL RECORDS OF THE PLANNED LISTINGS:\n" + "\n".join(records)
+        )
+        if notes:
+            text += "\n\nCODE NOTES:\n" + "\n".join(notes)
+        if others:
+            text += "\n\nOTHER LISTINGS SEEN:\n" + "\n".join(others[:12])
+        return text
+
+    def _read_basket(self, picks: list[tuple[int, Line]], lanes: tuple[str, ...]) -> dict[str, Any] | None:
+        parsed = self._ask_json("review", BASKET_REVIEW_CONTRACT, self._basket_prompt(picks), lanes)
+        if parsed is None:
+            return None
+        ok = parsed.get("ok")
+        if isinstance(ok, str):
+            ok = {"true": True, "false": False}.get(ok.strip().lower())
+        if not isinstance(ok, bool):
+            return None
+        return {
+            "ok": ok,
+            "problems": [str(item)[:160] for item in self._as_list(parsed.get("problems"))][:5],
+            "bad": [str(item).strip() for item in self._as_list(parsed.get("bad"))],
+            "better": [str(item).strip() for item in self._as_list(parsed.get("better"))],
+        }
+
+    def review_basket_once(self) -> bool:
+        """One reader pass over the staged basket. False means do not buy yet; the picks were changed."""
+
+        picks = [(number, line) for number, line in enumerate(self.lines, 1) if line.chosen is not None]
+        if not picks or len(picks) != len(self.lines):
+            return True
+        cart_ids = sorted(line.chosen.id for _n, line in picks if line.chosen is not None)
+        key = "|".join(cart_ids) + "#" + str(self.plan_version)
+        self.basket_review_key = key
+        if key in self.basket_verdicts:
+            return self.basket_verdicts[key]
+        self.basket_verdicts[key] = True
+        if not (
+            self.basket_reviews < 3
+            and self.calls <= _CALL_CAP - 4
+            and not self._time_low()
+            and self.max_steps - self.step >= 5
+            and self.budget.allow("review")
+        ):
+            return True
+        self.basket_reviews += 1
+        first = self._read_basket(picks, ("light",))
+        if first is None or first["ok"]:
+            return True
+        if not (self.calls <= _CALL_CAP - 2 and self.budget.allow("review")):
+            return True
+        second = self._read_basket(picks, ("heavy",))
+        if second is None or second["ok"]:
+            return True
+        if any(line.held for _n, line in picks) and not self._cart_repairable():
+            return True
+        self.basket_verdicts[key] = False
+        self._apply_basket_fail(picks, key, second, first)
+        return False
+
+    def _apply_basket_fail(
+        self,
+        picks: list[tuple[int, Line]],
+        key: str,
+        verdict: dict[str, Any],
+        earlier: dict[str, Any],
+    ) -> None:
+        in_cart = {line.chosen.id for _n, line in picks if line.chosen is not None}
+        bad = {pid for pid in verdict["bad"] + earlier["bad"] if pid in in_cart} or set(in_cart)
+        better = [pid for pid in verdict["better"] + earlier["better"] if pid not in in_cart]
+        may_switch = key not in self.basket_switched
+        for _number, line in picks:
+            old = line.chosen
+            if old is None or old.id not in bad:
+                continue
+            self.review_rejected.add(old.id)
+            line.blocked.add(old.id)
+            line.decide_exclude.add(old.id)
+            self.decide_ok.discard(old.id)
+            self.recover_ids.discard(old.id)
+            old.confirmed = False
+            alt: Product | None = None
+            if may_switch:
+                for pid in better:
+                    prod = line.pool.get(pid)
+                    if prod is not None and not self._pick_unusable(prod, line) and self._buy_veto_kind(prod, line) is None:
+                        alt = prod
+                        break
+                if alt is not None:
+                    self.better_switches += 1
+                    self.basket_switched.add(key)
+                    may_switch = False
+                    if alt.id not in self.review_picks:
+                        self.review_picks.append(alt.id)
+            if alt is None:
+                alt = self._choose(line)
+                if alt is not None and (alt.id == old.id or self._pick_unusable(alt, line)):
+                    alt = None
+            held = line.held or self.cart.get(old.id, 0) > 0
+            if alt is not None:
+                self._trust_pick(line, alt, "second reader pick")
+            if held:
+                line.swap_to = alt
+                line.swap_phase = "remove"
+                line.held = True
+                line.chosen = old
+            else:
+                line.chosen = alt
+                line.held = False
+
+    def _buy_cleared(self) -> bool:
+        try:
+            return self.review_basket_once()
+        except Exception:
+            return True
+
+    def _need_norm(self, text: Any) -> str:
+        return " ".join(_TOKEN.findall(str(text or "").lower()))
+
+    def _aside_target(self, line: Line, said: str, quote: str) -> str | None:
+        norm = self._need_norm(said)
+        if not norm:
+            return None
+        live = [
+            need
+            for need in list(line.hard_musts or []) + list(line.musts or []) + list(line.prefs or []) + list(line.told)
+            if isinstance(need, str) and need not in line.dropped
+        ]
+        hits = []
+        for need in live:
+            have = self._need_norm(need)
+            if have and (have == norm or (len(norm) >= 6 and (norm in have or have in norm))):
+                hits.append(need)
+        if not hits:
+            return None
+        for need in hits:
+            if bound_kind(need) or line.need_origin.get(need, "firm_request") != "firm_request":
+                return None
+        proof = self._need_norm(quote)
+        if len(proof) < 4 or proof not in self._need_norm(self.query):
+            return None
+        shown = tokens(proof)
+        if not any(same_word(word, shown) for word in content_words(hits[0])):
+            return None
+        return hits[0]
+
+    def _drop_need(self, line: Line, need: str) -> None:
+        line.dropped.add(need)
+        line.musts = [item for item in line.musts if item not in line.dropped]
+        line.hard_musts = [item for item in line.hard_musts if item not in line.dropped]
+        line.prefs = [item for item in line.prefs if item not in line.dropped]
+        line.slot_cache = None
+        line.vocab_cache = None
+        line.full_cache = None
+        line.row_sniff.clear()
+        line._row_sniff_key = None  # type: ignore[attr-defined]
+        for prod in line.pool.values():
+            prod.claim_cache = {}
+        self.plan_version += 1
+        self.set_asides += 1
+
+    def apply_set_aside(self, entries: Any) -> set[int]:
+        """Apply request-sourced waivers that the request text itself proves. Returns items whose fits must be discarded."""
+
+        refused: set[int] = set()
+        count = len(self.lines)
+        for entry in self._as_list(entries)[:6]:
+            if not isinstance(entry, dict):
+                continue
+            match = re.search(r"\d+", str(entry.get("item") if entry.get("item") is not None else ""))
+            number = int(match.group()) if match else None
+            if number is not None and not 1 <= number <= count:
+                number = None
+            if number is None and count == 1:
+                number = 1
+            numbers = [number] if number is not None else list(range(1, count + 1))
+            applied = False
+            for index in numbers:
+                line = self.lines[index - 1]
+                need = self._aside_target(line, str(entry.get("requirement") or ""), str(entry.get("quote") or ""))
+                if need is None:
+                    refused.add(index)
+                    continue
+                self._drop_need(line, need)
+                applied = True
+            if not applied:
+                refused.update(numbers)
+        return refused
+
+    def _sweep_needy(self) -> list[tuple[int, Line]]:
+        needy: list[tuple[int, Line]] = []
+        for number, line in enumerate(self.lines, 1):
+            if line.held and line.chosen is not None and line.chosen.id not in line.blocked:
+                continue
+            if self._choose(line) is None:
+                needy.append((number, line))
+        return needy
+
+    def _sweep_mark(self) -> str:
+        parts = []
+        for line in self.lines:
+            opened = sum(1 for prod in line.pool.values() if prod.opened)
+            chosen = line.chosen.id if line.chosen is not None else ""
+            parts.append(f"{len(line.pool)}:{opened}:{len(line.blocked)}:{len(line.dropped)}:{chosen}")
+        return "|".join(parts) + "#" + str(self.plan_version)
+
+    def _sweep_prompt(self, needy: list[tuple[int, Line]]) -> str | None:
+        full: list[str] = []
+        hits: list[str] = []
+        used = 0
+        for number, line in needy:
+            usable = [
+                prod
+                for prod in list(line.pool.values())[::-1]
+                if prod.stock is not False
+                and not notes_say_sold_out(prod)
+                and prod.id not in self.review_rejected
+                and not (prod.anchor and not prod.from_search)
+                and self._affordable(prod, line)
+            ]
+            shown_full = 0
+            shown_hit = 0
+            for prod in usable:
+                if prod.opened:
+                    if shown_full >= 8 or used >= 6500:
+                        continue
+                    record = self._listing_record(prod, line, 900)
+                    used += len(record)
+                    shown_full += 1
+                    full.append(f"item {number} FULL {record}")
+                else:
+                    if shown_hit >= 14:
+                        continue
+                    shown_hit += 1
+                    hits.append(f"item {number} HIT {json.dumps(row_sniff_record(prod, limit=320), default=str)}")
+        if not full and not hits:
+            return None
+        names = "; ".join(f"item {number} ({line.label})" for number, line in needy)
+        text = (
+            f"{ATTR_READ_CONTRACT}\n\nREQUEST:\n{(self.query or '')[:1500]}\n\n"
+            f"NEEDS IN FORCE (tags show the source of each need):\n{format_force_ledger(self, tags=True)}\n\n"
+            f"ITEMS STILL WITHOUT A LISTING: {names}"
+        )
+        if full:
+            text += "\n\nFULL RECORDS (newest first):\n" + "\n".join(full)
+        if hits:
+            text += "\n\nHIT ROWS NOT OPENED:\n" + "\n".join(hits)
+        return text
+
+    def _sweep_read(self, needy: list[tuple[int, Line]]) -> dict[str, Any] | None:
+        body = self._sweep_prompt(needy)
+        if body is None:
+            return None
+        return self._ask_json("sweep", REFUSE_SWEEP_CONTRACT, body)
+
+    def _sweep_fits(self, got: dict[str, Any], needy: list[tuple[int, Line]]) -> dict[int, list[str]]:
+        refused = self.apply_set_aside(got.get("set_aside"))
+        raw = got.get("fits")
+        if isinstance(raw, list) and len(self.lines) == 1:
+            raw = {"1": raw}
+        wanted = {number for number, _line in needy}
+        found: dict[int, list[str]] = {}
+        if not isinstance(raw, dict):
+            return found
+        for key, ids in raw.items():
+            match = re.search(r"\d+", str(key))
+            number = int(match.group()) if match else (1 if len(self.lines) == 1 else None)
+            if number is None or number in refused or number not in wanted or not 1 <= number <= len(self.lines):
+                continue
+            line = self.lines[number - 1]
+            valid: list[str] = []
+            for pid in self._as_list(ids)[:4]:
+                prod = line.pool.get(str(pid).strip())
+                if prod is None or prod.id in self.sweep_adopted or prod.id in valid or prod.id in self.review_rejected:
+                    continue
+                if prod.stock is False or self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash"):
+                    continue
+                valid.append(prod.id)
+            if valid:
+                found[number] = valid
+        return found
+
+    def _sweep_open(self, targets: list[tuple[Line, str]]) -> int:
+        if not self.inspect:
+            return 0
+        spare = self.max_steps - self.step - 5
+        sent = 0
+        for line, pid in targets[:6]:
+            if sent >= spare or self.finished or self._time_low():
+                break
+            prod = line.pool.get(pid)
+            if prod is None or prod.opened:
+                continue
+            self.open_mark.add(pid)
+            line.opens = [item for at, item in enumerate(line.opens) if at < line.open_at or item[1] != pid]
+            if self._send({"op": "open", "tool": self.inspect[0].name, "ids": [pid], "line": line}):
+                sent += 1
+        return sent
+
+    def _sweep_wanted(self) -> bool:
+        return (
+            self.refuse_tool is not None
+            and bool(self.lines)
+            and self.refuse_sweeps < 3
+            and self.calls <= _CALL_CAP - 2
+            and not self._time_low()
+            and self.max_steps - self.step >= 3
+            and self.budget.allow("sweep")
+            and any(line.pool for line in self.lines)
+            and not self._budget_impossible()
+        )
+
+    def sweep_before_refuse(self) -> bool:
+        """True when refusing may go ahead. False when a fit was put back in play."""
+
+        if not self._sweep_wanted():
+            return True
+        mark = self._sweep_mark()
+        if mark in self.refuse_sweep_marks:
+            return True
+        self.refuse_sweep_marks.add(mark)
+        needy = self._sweep_needy()
+        if not needy:
+            return True
+        self.refuse_sweeps += 1
+        got = self._sweep_read(needy)
+        if got is None:
+            return True
+        fits = self._sweep_fits(got, needy)
+        wanted_open = [str(pid).strip() for pid in self._as_list(got.get("open"))]
+        for number, ids in fits.items():
+            wanted_open.extend(pid for pid in ids if not self.lines[number - 1].pool[pid].opened)
+        targets: list[tuple[Line, str]] = []
+        for pid in dict.fromkeys(wanted_open):
+            for _number, line in needy:
+                prod = line.pool.get(pid)
+                if prod is not None and not prod.opened:
+                    targets.append((line, pid))
+                    break
+        if targets and self.refuse_open_rounds < 1:
+            self.refuse_open_rounds += 1
+            if self._sweep_open(targets) and self._sweep_wanted():
+                again = self._sweep_read(needy)
+                if again is not None:
+                    got = again
+                    fits = self._sweep_fits(got, needy)
+        if not fits or any(number not in fits for number, _line in needy):
+            self.refuse_sweep_marks.add(self._sweep_mark())
+            return True
+        picks: list[tuple[Line, list[str]]] = []
+        for number, line in needy:
+            ids = list(fits[number])
+            if self._wants_cheap():
+                ids.sort(key=lambda pid: (line.pool[pid].price is None, line.pool[pid].price or 0))
+            picks.append((line, ids))
+        self.refuse_candidates = [pid for _line, ids in picks for pid in ids]
+        for line, ids in picks:
+            prod = line.pool[ids[0]]
+            self.sweep_adopted.add(prod.id)
+            self._install_pick(line, prod)
+        return False
+
+    def _sweep_gate(self) -> bool:
+        try:
+            return not self.sweep_before_refuse()
+        except Exception:
+            return False
 
     def _swap_intent(self) -> dict[str, Any] | None:
         if not self._wants_cheap() or self.cart_tool is None:
@@ -8106,6 +8657,9 @@ class Session:
     def _choose(self, line: Line) -> Product | None:
         """A stocked listing that is not contradicted. An unverified preference does not veto."""
 
+        pinned = self._pinned_pick(line)
+        if pinned is not None:
+            return pinned
         if line.decide and not line.decide_fallback:
             action = line.decide.get("action")
             if action == "buy":
