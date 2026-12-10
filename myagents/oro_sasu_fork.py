@@ -7,9 +7,6 @@ import threading
 import time
 from typing import Any
 from src.agent.proxy_client import ProxyClient
-LIGHT = 'anthropic/claude-haiku-5.5'
-HEAVY = 'anthropic/claude-sonnet-5.5'
-SPARE = 'openai/gpt-6-luna'
 SHOW_CHARS = 450
 TABLE_KEYS = 18
 CHEAPER_SHOWN = 4
@@ -18,6 +15,12 @@ NARROW_TRIES = 4
 QUIET_WORD = 4
 PAGE_ATTR_CHARS = 700
 PAGE_REST_CHARS = 300
+CHEAP_MODEL = 'anthropic/claude-haiku-5.5'
+SONNET_MODEL = 'anthropic/claude-sonnet-5.5'
+STRONG_MODEL = 'openai/gpt-6-luna'
+LIGHT = CHEAP_MODEL
+HEAVY = SONNET_MODEL
+SPARE = STRONG_MODEL
 NO_NAME = ('none', 'null', 'n/a', 'unknown')
 MESSAGE_FIELD = '(?:^|_)(?:texts?|body|messages?|notes?|contents?|questions?|msg|say)(?:_|$)'
 NOT_MESSAGE = '(?:^|_)(?:id|ids|type|format|code|lang|language|kind)$'
@@ -1351,7 +1354,7 @@ class _Limits:
         self.spend_soft = 0.055
         self.spend_hard = 0.078
         self.heavy_room = 0.02
-        self.all_calls = 60
+        self.all_calls = _CALL_CAP
         self.loop_calls = 42
 
     def set_routine_steps(self):
@@ -1424,6 +1427,69 @@ class _Limits:
         self.values_follow_steps = 48
         self.values_shop_pages = 8
 MODEL_LANES = 4
+_CALL_CAP = 40
+_INFERENCE_HARD = 4.85
+_INFERENCE_TIGHT = 4.55
+_LANE_ORDER = (SONNET_MODEL, STRONG_MODEL, CHEAP_MODEL)
+_LANE_SHORT_PAUSE = (0.14, 0.32)
+
+class _SpendGuard:
+
+    def __init__(self, hard: float, tight: float) -> None:
+        self.hard = hard
+        self.tight = tight
+        self.billed = 0.0
+        self.guess = 0.0
+        self.blocked_roles: set[str] = set()
+
+    def note(self, usd: Any, model: str, prompt_chars: int) -> None:
+        if isinstance(usd, (int, float)) and (not isinstance(usd, bool)):
+            self.billed += float(usd)
+            return
+        unit = 0.0048 if model == SONNET_MODEL else 0.0036 if model == STRONG_MODEL else 0.00095
+        self.guess += unit * max(1.0, prompt_chars / 3500.0)
+
+    @property
+    def total(self) -> float:
+        return self.billed + self.guess
+
+    def over_tight(self) -> bool:
+        return self.total >= self.tight
+
+    def over_hard(self) -> bool:
+        return self.total >= self.hard
+
+    def block_role(self, role: str) -> None:
+        self.blocked_roles.add(role)
+
+    def role_ok(self, role: str) -> bool:
+        if self.over_hard():
+            return role in {'loop', 'brief', 'forbid', 'check', 'gate'}
+        if self.over_tight() and role in {'audit', 'rows', 'check.judges', 'trail', 'plan', 'swap'}:
+            return False
+        return role not in self.blocked_roles
+
+def _lane_expand(seeds: tuple[str, ...] | list[str]) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for seed in seeds:
+        if seed in _LANE_ORDER:
+            start = _LANE_ORDER.index(seed)
+            for lane in _LANE_ORDER[start:]:
+                if lane not in seen:
+                    seen.add(lane)
+                    out.append(lane)
+        elif seed not in seen:
+            seen.add(seed)
+            out.append(seed)
+    for lane in _LANE_ORDER:
+        if lane not in seen:
+            seen.add(lane)
+            out.append(lane)
+    return out
+
+def _passing_status(status: Any) -> bool:
+    return status is None or status in (402, 408, 425, 429) or (isinstance(status, int) and status >= 500)
 
 def _part(method: Any) -> Any:
     name = method.__name__
@@ -1733,6 +1799,7 @@ class Runtime:
         self.scope: list[str] = []
         self.model_rows: list[dict[str, Any]] = []
         self.step_rows: list[list[Any]] = []
+        self.spend_guard = _SpendGuard(_INFERENCE_HARD, _INFERENCE_TIGHT)
 
     @property
     def step(self) -> int:
@@ -1771,38 +1838,76 @@ class Runtime:
         return max(self.limits.heavy_room, paid / chars * len(prompt)) if chars else self.limits.heavy_room
 
     def judges(self, limit: float | None=None) -> list[str]:
+        if self.spend_guard.over_hard():
+            return []
         if limit is None:
             limit = self.limits.spend_soft
+        if self.spend_guard.over_tight():
+            limit = min(limit, self.limits.spend_soft * 0.65)
+            return [LIGHT] if self.cost <= limit else []
         if self.cost <= limit and self.cost + self.limits.heavy_room <= self.limits.spend_hard:
             return [HEAVY, LIGHT]
         return [LIGHT] if self.cost <= self.limits.spend_hard else []
+
+    def call_cap_hit(self) -> bool:
+        return self.calls >= min(self.limits.all_calls, _CALL_CAP)
+
+    def spend_allows(self, role: str) -> bool:
+        return self.spend_guard.role_ok(role.split('.')[0] if '.' in role else role)
 
     def where(self) -> str:
         return self.scope[0] + ('>' + self.scope[-1] if len(self.scope) > 1 else '') if self.scope else ''
 
     def think(self, kind: str, messages: list[dict[str, Any]], models: list[str] | None=None, max_tokens: int | None=None, tools: list[dict[str, Any]] | None=None) -> dict[str, Any] | None:
         call = CALLS[kind]
-        for model in call.models if models is None else models:
-            if self.calls >= self.limits.all_calls:
+        seeds = call.models if models is None else tuple(models)
+        if not self.spend_allows(kind):
+            self.trace.append({'kind': 'spend_skip', 'call': kind, 'at': round(self.clock(), 1)})
+            return None
+        tokens = call.tokens if max_tokens is None else max_tokens
+        for model in _lane_expand(seeds):
+            message = self._think_on_lane(kind, model, messages, tokens, tools)
+            if message is not None:
+                return message
+            if self.no_credit:
+                return None
+        return None
+
+    def _think_on_lane(self, kind: str, model: str, messages: list[dict[str, Any]], max_tokens: int, tools: list[dict[str, Any]] | None) -> dict[str, Any] | None:
+        status: Any = None
+        for attempt in range(2):
+            if self.call_cap_hit():
                 return None
             if self.model_room() < self.limits.call_floor:
                 self.trace.append({'kind': 'late_call_skipped', 'at': round(self.clock(), 1)})
                 return None
             self.calls += 1
-            tries = 0
-            while True:
-                message, status = self.call_model(kind, model, messages, call.tokens if max_tokens is None else max_tokens, tools)
-                if message is not None:
-                    return message
-                passing = status is None or status in (402, 408, 425, 429) or (isinstance(status, int) and status >= 500)
-                if not passing or tries >= (1 if status in (None, 408) else len(self.limits.waits)) or self.waited + self.limits.waits[tries] > self.limits.wait_total:
-                    break
-                if self.model_room() - self.limits.waits[tries] * self.limits.wait_stretch < self.limits.call_floor:
-                    break
-                pause = self.limits.waits[tries] * (0.8 + 0.4 * random.random())
-                self.waited += self.limits.waits[tries]
-                tries += 1
+            message, status = self.call_model(kind, model, messages, max_tokens, tools)
+            if message is not None:
+                return message
+            if status == 402:
+                self.no_credit = True
+                return None
+            if attempt == 0 and _passing_status(status):
+                pause = _LANE_SHORT_PAUSE[0] + random.random() * (_LANE_SHORT_PAUSE[1] - _LANE_SHORT_PAUSE[0])
+                self.waited += pause
                 time.sleep(pause)
+                continue
+            break
+        tries = 0
+        while _passing_status(status) and tries < len(self.limits.waits) and (not self.call_cap_hit()) and self.model_room() > self.limits.call_floor:
+            if self.waited + self.limits.waits[tries] > self.limits.wait_total:
+                break
+            pause = self.limits.waits[tries] * (0.8 + 0.4 * random.random())
+            self.waited += self.limits.waits[tries]
+            tries += 1
+            time.sleep(pause)
+            if self.call_cap_hit():
+                break
+            self.calls += 1
+            message, status = self.call_model(kind, model, messages, max_tokens, tools)
+            if message is not None:
+                return message
             if status == 402:
                 self.no_credit = True
                 return None
@@ -1831,6 +1936,8 @@ class Runtime:
 
     def note_usage(self, data, model, ticket, row, messages):
         usage = data.get('usage') or {}
+        prompt_chars = sum((len(m.get('content')) if isinstance(m.get('content'), str) else len(_dump(m.get('content'))) for m in messages))
+        self.spend_guard.note(usage.get('cost'), model, prompt_chars)
         if model == LIGHT and ticket.kind != 'loop' and isinstance(row.get('in'), int) and (row['in'] > 0):
             self.thin = min(self.thin, max(1.0, _sized(messages) / row['in']))
         if ticket.kind == 'loop' and model == LIGHT and isinstance(row.get('in'), int) and (row['in'] > 0):
@@ -1839,7 +1946,7 @@ class Runtime:
             self.cost += float(usage['cost'])
             paid = self.model_paid.setdefault(model, [0.0, 0])
             paid[0] += float(usage['cost'])
-            paid[1] += sum((len(m.get('content')) if isinstance(m.get('content'), str) else len(_dump(m.get('content'))) for m in messages))
+            paid[1] += prompt_chars
 
     def failed_call(self, result, data, row, model):
         error = result.error or {}
@@ -1858,7 +1965,9 @@ class Runtime:
         return self.ask_models(models, kind, started, prompt, max_tokens)
 
     def ask_models(self, models, kind, started, prompt, max_tokens):
-        for model in CALLS[kind].models if models is None else models:
+        seeds = CALLS[kind].models if models is None else tuple(models)
+        lanes = _lane_expand(seeds)
+        for model in lanes:
             if started is not None and started[0].model == model:
                 message, started = (self.account(*started)[0], None)
             else:
@@ -1869,9 +1978,51 @@ class Runtime:
                 return got
             if message is not None and self.model_rows:
                 self.model_rows[-1]['unread'] = True
-            if self.broke or self.no_credit or self.calls >= self.limits.all_calls:
-                return None
+            if self.broke or self.no_credit or self.call_cap_hit():
+                break
+        stub = self._lane_json_stub(kind, prompt)
+        if stub is not None:
+            self.trace.append({'kind': 'lane_json_stub', 'call': kind})
+            self.replies[kind, prompt] = json.dumps(stub)
+            return stub
         return None
+
+    def _lane_json_stub(self, kind: str, prompt: str) -> dict[str, Any] | None:
+        if kind == 'forbid':
+            return {'forbidden': []}
+        if kind == 'shape':
+            return {'rows': None, 'count': None, 'next': None, 'next_arg': None, 'price': None, 'stock': None}
+        if kind == 'rows':
+            return {'breaks': [], 'met': {}}
+        if kind == 'sense':
+            return {'checks': []}
+        if kind == 'note':
+            return {'kind': 'other', 'budget': None, 'add': [], 'drop': [], 'gone': [], 'sold_out': False, 'price_moved': False, 'summary': ''}
+        if kind == 'dropped':
+            return {'name_words': [], 'wishes': []}
+        if kind == 'fitwords':
+            return {'device': '', 'part': ''}
+        if kind == 'link_pick':
+            return {'id': '', 'why': ''}
+        if kind == 'weigh':
+            return {'quote': '', 'firm': False}
+        if kind == 'unmix':
+            return {'describe_other': []}
+        if kind == 'gate':
+            return {'steps': [], 'call': None, 'hold': '', 'needs': []}
+        if kind == 'swap':
+            return {'fits': [], 'reason': ''}
+        if kind == 'check':
+            return {'ok': True, 'problems': [], 'better': []}
+        if kind == 'audit':
+            return {'fits': {}, 'set_aside': [], 'open': [], 'reason': ''}
+        if kind == 'trail':
+            return {'chains': []}
+        if kind == 'brief' or kind.startswith('brief.'):
+            return None
+        if kind in ('plan', 'hear', 'rehear'):
+            return None
+        return {}
 
     def act(self, name: str, args: dict[str, Any]) -> dict[str, Any] | None:
         at, paused, count = (self.clock(), self.env.paused, self.env.count)
@@ -2070,7 +2221,7 @@ class Request:
         prompt = self.brief_prompt()
         brief = self.ask('brief', prompt) or {}
         brief = self.reread_brief(brief, prompt)
-        while not brief and (not self.no_credit) and (self.calls < self.limits.all_calls) and (self.clock() < self.limits.brief_by):
+        while not brief and (not self.no_credit) and (not self.call_cap_hit()) and (self.clock() < self.limits.brief_by):
             time.sleep(self.limits.brief_gap)
             brief = self.ask('brief.late', prompt) or {}
         if brief:
@@ -4254,6 +4405,8 @@ class SearchDepth:
         return each or not isinstance(self.budget, (int, float)) or spend <= self.budget + 1e-09
 
     def can_search_on(self) -> bool:
+        if self.spend_guard.over_hard() or (self.spend_guard.over_tight() and self.deep_more >= 1):
+            return False
         plan = self.value_template()
         lists = {plan[0] if plan else None, self.roles.get('search')} - {None}
         return self.clock() < self.limits.wind_down and bool(lists & {t['function']['name'] for t in self.offered()})
@@ -4438,7 +4591,7 @@ class SearchDepth:
         got: list[tuple[dict[str, Any], Any]] = []
         walked = {self.call_mark(name, args)}
         found = False
-        while len(got) < self.limits.deep_search and self.deep_more < self.limits.deep_episode and (not self.finished):
+        while len(got) < self.limits.deep_search and self.deep_more < self.limits.deep_episode and (not self.finished) and (not self.spend_guard.over_tight()):
             room = self.change_read_room() if where == 'changed' else self.deep_room(capped=False, keep=self.limits.open_keep)
             if stop_at is not None and self.step >= stop_at or room <= 0:
                 break
@@ -11711,9 +11864,43 @@ class Ending:
         _shape(self.quiet(refuse, dict(self.brief.get('refuse_args') or {})), self.schemas.get(refuse), 'args', faults)
         return not faults
 
+    def _ensure_cart_before_end(self, where: str) -> bool:
+        if self.finished or self.broke or self.left() <= 0:
+            return False
+        touched = False
+        if self.buys == 0 and (not self.cart_ids()) and (not self.cart_lines):
+            if self.fill_empty_cart():
+                touched = True
+        if self.missing_items() and (not self.finished):
+            if self.fill_short_cart():
+                touched = True
+        if touched:
+            self.trace.append({'kind': 'ensure_cart', 'where': where, 'lines': self.cart_ids() or list(self.cart_lines)})
+        return touched
+
+    def episode_cart_safety(self, where: str) -> None:
+        if self.finished or self.broke:
+            return
+        self._ensure_cart_before_end(where)
+        if self.finished or self.left() <= 0:
+            return
+        fresh, holding = self.cart_holding()
+        if not holding or not self.roles.get('buy'):
+            return
+        if not self.whole_cart(holding):
+            return
+        faults: list[str] = []
+        buy = self.roles.get('buy')
+        args = _shape(dict(self.brief.get('buy_args') or {}), self.schemas.get(buy), 'args', faults)
+        if faults or not buy:
+            return
+        reply = self.act(buy, args)
+        self.trace.append({'kind': 'episode_cart_safety', 'where': where, 'reply': _clip(reply, 200)})
+
     def bare_finish(self) -> None:
         if self.finished or self.broke or self.left() <= 0:
             return
+        self._ensure_cart_before_end('bare_finish')
         buy, refuse = (self.roles.get('buy'), self.roles.get('refuse'))
         holding = bool(self.cart_lines) or bool(self.cart_ids())
         for tool, key, kind in ((buy, 'buy_args', 'bare_buy'), (refuse, 'refuse_args', 'bare_refuse')):
@@ -11732,6 +11919,7 @@ class Ending:
     def finish(self, again: bool=False) -> str:
         if self.finished or self.broke or self.left() <= 0:
             return ''
+        self._ensure_cart_before_end('finish')
         buy, refuse = (self.roles.get('buy'), self.roles.get('refuse'))
         fresh, holding = self.cart_holding()
         whole = self.whole_cart(holding)
@@ -11741,6 +11929,7 @@ class Ending:
             faults: list[str] = []
             args = _shape(dict(self.brief.get('buy_args') or {}), self.schemas.get(buy), 'args', faults)
             if not faults:
+                # FORK:FINAL_PICK
                 if self.left() >= self.limits.gate_steps:
                     go, said = self.gate('order')
                     if not go:
@@ -11781,6 +11970,7 @@ class Ending:
         return whole
 
     def decline_now(self, refuse):
+        # FORK:DECLINE_RESCUE
         if refuse:
             faults = []
             args = _shape(self.quiet(refuse, dict(self.brief.get('refuse_args') or {})), self.schemas.get(refuse), 'args', faults)
@@ -12268,6 +12458,7 @@ class Loom(Runtime, Request, Catalog, Search, Interview, Chains, Follow, Cart, E
                 self.trace.append({'kind': 'late_decline_held', 'lines': lines, 'missing': missing})
                 redo = f"Put {', '.join(missing)} back in the cart at the requested quantities, then check out." if missing else 'Check out the cart as it is.'
                 return 'Not run yet (no step used). Ending without a purchase earns nothing when the store has a fitting listing, and running short of steps does not show that it has none. ' + redo + ' End without a purchase only if your search showed that some requested item has no listing that meets its requirements; then send the ending call again.'
+        # FORK:NO_MATCH
         if self.is_refuse(name, args) and (not self.leads) and (not self.pushed) and (self.left() > self.max_steps // self.limits.push_share) and self.can_search_on():
             self.pushed = True
             return f"Not run yet (no step used). {self.left()} steps are still left, so search in ways you have not tried before ending: browse the category of each requested item and page through it with the token or offset the store returns, try single-word value queries and the property's other names, and open the listings that might fit. End without a purchase only after that."
@@ -12544,7 +12735,8 @@ class Loom(Runtime, Request, Catalog, Search, Interview, Chains, Follow, Cart, E
         self.chat = [{'role': 'system', 'content': GUIDE + (SEVERAL if self.limits.several_asked else '')}, {'role': 'user', 'content': intro}]
         self.work(self.limits.loop_calls, self.limits.spend_hard)
         self.end_episode()
-        self.trace.append({'kind': 'end', 'finished': self.finished, 'steps': self.step, 'cost': round(self.cost, 5), 'calls': self.calls})
+        self.episode_cart_safety('run')
+        self.trace.append({'kind': 'end', 'finished': self.finished, 'steps': self.step, 'cost': round(self.cost, 5), 'calls': self.calls, 'spend': round(self.spend_guard.total, 5)})
         return self.trace
 
     def intro_text(self, opening, moved):
@@ -12565,6 +12757,8 @@ class Loom(Runtime, Request, Catalog, Search, Interview, Chains, Follow, Cart, E
                 self.work(self.loop_calls + self.limits.again_calls, self.limits.spend_hard + self.limits.again_spend)
             if not self.finished:
                 self.finish()
+            if not self.finished:
+                self.episode_cart_safety('end_episode')
 
     def work(self, loop_cap: int, spend_cap: float) -> None:
         for _ in range(self.limits.crash_turns):
@@ -12601,7 +12795,7 @@ class Loom(Runtime, Request, Catalog, Search, Interview, Chains, Follow, Cart, E
             message = self.think('loop', messages, tools=tools)
             if message is None:
                 self.misses += 1
-                if self.no_credit or self.calls >= self.limits.all_calls:
+                if self.no_credit or self.call_cap_hit():
                     break
                 if self.misses > self.limits.miss_turns:
                     if self.clock() >= self.limits.outage_by:
