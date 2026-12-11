@@ -896,7 +896,7 @@ def _shape(value: Any, schema: Any, where: str, faults: list[str]) -> Any:
         if any((_lxfits_kind(value, k) for k in kinds)):
             pass
         else:
-            faults.append(f'{where} should be {'/'.join(kinds)}')
+            faults.append(f'{where} should be {"/".join(kinds)}')
             return value
     options = schema.get('enum')
     if isinstance(options, list) and value not in options:
@@ -917,14 +917,14 @@ def _shape(value: Any, schema: Any, where: str, faults: list[str]) -> Any:
         faults.append(f'{where} is too short')
     if isinstance(value, (int, float)) and (not isinstance(value, bool)):
         if isinstance(schema.get('minimum'), (int, float)) and value < schema['minimum']:
-            faults.append(f'{where} is below {schema['minimum']}')
+            faults.append(f'{where} is below {schema["minimum"]}')
         if isinstance(schema.get('maximum'), (int, float)) and value > schema['maximum']:
-            faults.append(f'{where} is above {schema['maximum']}')
+            faults.append(f'{where} is above {schema["maximum"]}')
     if isinstance(value, list):
         if isinstance(schema.get('maxItems'), int) and len(value) > schema['maxItems']:
-            faults.append(f'{where} allows at most {schema['maxItems']} entries')
+            faults.append(f'{where} allows at most {schema["maxItems"]} entries')
         if isinstance(schema.get('minItems'), int) and len(value) < schema['minItems']:
-            faults.append(f'{where} needs at least {schema['minItems']} entries')
+            faults.append(f'{where} needs at least {schema["minItems"]} entries')
         if isinstance(schema.get('items'), dict):
             value = [_shape(v, schema['items'], f'{where}[{i}]', faults) for i, v in enumerate(value)]
     if isinstance(value, dict):
@@ -1566,7 +1566,7 @@ class Cairn:
         lines = []
         for tool in self.tools:
             fn = tool['function']
-            lines.append(f'- {fn['name']}: {fn.get('description', '')} | parameters: {_lxdump(fn.get('parameters') or {})}')
+            lines.append(f'- {fn["name"]}: {fn.get("description", "")} | parameters: {_lxdump(fn.get("parameters") or {})}')
         prompt = BRIEF + '\nTOOLS:\n' + '\n'.join(lines) + '\n\nREQUEST:\n' + self.request
         if self.view.get('opening') is not None:
             prompt += '\n\nOPENING NOTE FROM THE STORE:\n' + _lxdump(_lxclip(self.view.get('opening'), 1500))
@@ -1874,12 +1874,12 @@ class Cairn:
                 scope = 'for each item'
             else:
                 scope = 'in total'
-            parts.append(f'budget: at most {self.budget} {brief.get('budget_unit') or ''} {scope}'.replace('  ', ' '))
+            parts.append(f'budget: at most {self.budget} {brief.get("budget_unit") or ""} {scope}'.replace('  ', ' '))
         pick = brief.get('pick')
         if pick == 'cheapest':
             parts.append('pick: the cheapest listing that fits (lowest price)')
         elif pick in ('most', 'least'):
-            parts.append(f'pick: the {pick} {brief.get('pick_measure') or ''} among fitting listings'.replace('  ', ' '))
+            parts.append(f'pick: the {pick} {brief.get("pick_measure") or ""} among fitting listings'.replace('  ', ' '))
         else:
             parts.append('pick: any listing that fits everything')
         if brief.get('in_stock_only', True) is not False:
@@ -1895,12 +1895,12 @@ class Cairn:
             parts.append('if nothing fits: end without naming or suggesting any listing')
         for entry in self.process:
             when = {'choose': 'before choosing', 'order': 'at the order (Cairn does it when you check out)', 'end': 'at an ending without a purchase (Cairn does it then)'}[entry['when']]
-            parts.append(f'step the request asks for, {when}: {entry['step']}')
+            parts.append(f'step the request asks for, {when}: {entry["step"]}')
         facts = self.lx_facts_tool()
         if facts and (self.facts_from.get(facts) is True or self.roles.get('offer')):
             bare = sorted((t for t in self.lx_page_tools() | {self.roles.get('offer') or ''} if t and self.facts_from.get(t) is False))
             pages = sorted((t for t in self.lx_page_tools() if t != facts))
-            parts.append(f'listing attributes come from {facts}' + (f'; {', '.join(bare)} show none' if bare else '') + (f"; a listing's page (what a chain of pages or a page check means) is shown by {' or '.join(pages)}" if pages else ''))
+            parts.append(f'listing attributes come from {facts}' + (f'; {", ".join(bare)} show none' if bare else '') + (f"; a listing's page (what a chain of pages or a page check means) is shown by {' or '.join(pages)}" if pages else ''))
         return '\n'.join(('- ' + p for p in parts))
 
     def step_banner(self) -> str:
@@ -2910,7 +2910,7 @@ class Cairn:
             if self.price_of(i) is not None:
                 _lx_acc_30.append(f'{i} at {self.price_of(i):g}')
         lines = _lx_acc_30
-        return f"Not run yet (no step used). {self.left()} steps are left and the pick is the cheapest. Searches may read only part of a listing, so a requirement's value finds only some of the fitting listings, and rows come in no price order. Before checking out, run a few more searches for each item under other names for the product (its plain one-word name, synonyms, words from fitting titles you have seen) and look only at buyable rows priced below the cart's line" + (f' ({'; '.join(lines)})' if lines else '') + '; read the attributes of the cheapest such rows, swap in any that fits, then check out.'
+        return f"Not run yet (no step used). {self.left()} steps are left and the pick is the cheapest. Searches may read only part of a listing, so a requirement's value finds only some of the fitting listings, and rows come in no price order. Before checking out, run a few more searches for each item under other names for the product (its plain one-word name, synonyms, words from fitting titles you have seen) and look only at buyable rows priced below the cart's line" + (f' ({"; ".join(lines)})' if lines else '') + '; read the attributes of the cheapest such rows, swap in any that fits, then check out.'
 
     def lx_note_facts(self, tool: str, shown: bool) -> None:
         if shown:
@@ -3497,7 +3497,7 @@ class Cairn:
             caps = [m.group(1).strip() for n, need in self.needs_now() if n == number and need in item.told for m in [re.search('\\b(?:at most|no (?:more|greater|larger|higher) than|max(?:imum)?|up to)\\s+(' + AMOUNT + ')\\s*$', need.partition(':')[2].strip(), re.I)] if m]
             _lx_acc_40 = []
             for cap in caps:
-                _lx_acc_40.append(re.sub('\\b(\\w+)(?: \\1\\b)+', '\\1', f'{cap} {(pairs[0][0] if pairs else '')} {noun}'.strip()))
+                _lx_acc_40.append(re.sub('\\b(\\w+)(?: \\1\\b)+', '\\1', f'{cap} {(pairs[0][0] if pairs else "")} {noun}'.strip()))
             tries = _lx_acc_40
             tries += [f'{family} {value} {noun}'.strip() for family in self.lx_series_for(number) for value in [v for v, _ in pairs][:1] or ['']]
             tries += [f'{value} {noun}'.strip() for value, _ in pairs] + [value for value, _ in pairs if noun] + [f'{word} {noun}'.strip() for word in words[:SCAN_FIT_WORDS]] + ([noun] if noun else [])
@@ -3802,7 +3802,7 @@ class Cairn:
                     if self.lx_rows_of_item(number) >= OPEN_EACH:
                         break
                 else:
-                    shown.append(f'{query}: {('the store refused the call: ' + self.show(seen) if _lxfailed(seen) else 'no rows')}')
+                    shown.append(f'{query}: {("the store refused the call: " + self.show(seen) if _lxfailed(seen) else "no rows")}')
         if self.rows and self.roles.get('ask') and (self.messages_remaining() > 0):
             start = self.step
             _lx_acc_46 = []
@@ -4440,7 +4440,7 @@ class Cairn:
             return ''
         for lx_place, need in enumerate(list(item.told)):
             if need.partition(':')[2].strip() == value:
-                item.told[lx_place] = f'{need.partition(':')[0].strip()}: {rest}'
+                item.told[lx_place] = f'{need.partition(":")[0].strip()}: {rest}'
                 self.version += 1
         return f"{_lxdump(args.get(field))}: {', '.join(found[:6])} (the told value is {rest!r}: {value.split()[0]!r} was the reply's framing)"
 
@@ -4711,7 +4711,7 @@ class Cairn:
         text = ''
         while True:
             for size in range(share, 0, -1):
-                pieces = [f'{', '.join(lx_labels[:size][:-1])} or {lx_labels[:size][-1]}' if len(lx_labels[:size]) >= 2 else lx_labels[0] for _, lx_labels in parts]
+                pieces = [f'{", ".join(lx_labels[:size][:-1])} or {lx_labels[:size][-1]}' if len(lx_labels[:size]) >= 2 else lx_labels[0] for _, lx_labels in parts]
                 text = ', and '.join((f'what {piece} for the {self.lx_item_said(number)}' for piece, (number, _) in zip(pieces, parts)))
                 text = 'W' + text[1:].replace(' for the ', ' would you like for the ', 1) + '?'
                 args = self.lx_message_args(text)
@@ -4931,10 +4931,10 @@ class Cairn:
     def lx_ask_text(self, number: int, lx_labels: list[str], shown: bool=False) -> str:
         _lx_stamp_21 = 21 | 3
         if len(lx_labels) >= 2:
-            return f'What {', '.join(lx_labels[:-1])} or {lx_labels[-1]} would you like for the {self.lx_item_said(number)}?'
+            return f'What {", ".join(lx_labels[:-1])} or {lx_labels[-1]} would you like for the {self.lx_item_said(number)}?'
         alike = self.apart.get(lx_labels[0], {}).get(number)
         if alike:
-            return f'Apart from the {' and the '.join(alike)}, which {lx_labels[0]} would you like for the {self.lx_item_said(number)}?'
+            return f'Apart from the {" and the ".join(alike)}, which {lx_labels[0]} would you like for the {self.lx_item_said(number)}?'
         return self.question(number, lx_labels[0], self.lx_samples(number, lx_labels[0]) if shown else None)
 
     def lx_fit_ask(self, number: int, lx_labels: list[str], shown: bool) -> tuple[list[str], str]:
@@ -5458,7 +5458,7 @@ class Cairn:
                 item.dropped.extend(hit)
                 told.extend((f'dropped {m}' for m in hit))
                 if not hit:
-                    told.append(f'dropped {str(entry['property']).strip()} (' + self.lx_drop_folded(self.items.index(item) + 1, str(entry['property']).split(':')[0].strip()) + ')')
+                    told.append(f'dropped {str(entry["property"]).strip()} (' + self.lx_drop_folded(self.items.index(item) + 1, str(entry['property']).split(':')[0].strip()) + ')')
                     loose = self.lx_dropped_by_value(self.items.index(item) + 1, str(entry['property']).split(':')[0].strip())
                     item.dropped.extend(loose)
                     told.extend((f'dropped {m}' for m in loose))
@@ -5476,7 +5476,7 @@ class Cairn:
             return {}
         self.hear_reads += 1
         prompt = HEAR + '\n\nITEMS:\n' + '\n'.join((f'item {n}: {it.name}' for n, it in enumerate(self.items, 1)))
-        prompt += '\n\nQUESTIONS AND ANSWERS:\n' + '\n'.join((f'{i}. ({(f'about item {n}' if n else 'about several items')}) Q: {q}\nA: {a}' for i, (n, q, a) in enumerate(sent, 1)))
+        prompt += '\n\nQUESTIONS AND ANSWERS:\n' + '\n'.join((f'{i}. ({(f"about item {n}" if n else "about several items")}) Q: {q}\nA: {a}' for i, (n, q, a) in enumerate(sent, 1)))
         got = self.ask_json(prompt, list(models), 2500) or {}
         replies = [a for _, _, a in sent]
         _lx_acc_84 = []
@@ -5604,7 +5604,7 @@ class Cairn:
             record = self.full.get(lx_ident) or {}
             for key in {_lxspelled(k) for k in list(_lxfact_block(record) or {}) + list(record) if isinstance(k, str)} - {frozenset()}:
                 carried[key] = carried.get(key, 0) + 1
-        lx_named = frozenset().union(*(_lxspelled(f'{it.name} {it.shelf or ''}') for it in self.items))
+        lx_named = frozenset().union(*(_lxspelled(f'{it.name} {it.shelf or ""}') for it in self.items))
         _lx_acc_90 = []
         for w in _lxwords(re.sub('\\b(?:of|the|for)\\b', ' ', prop, flags=re.I)).split():
             if not _lxspelled(w) <= lx_named:
@@ -5694,7 +5694,7 @@ class Cairn:
         _lx_acc_91 = []
         for t in self.tools:
             if t['function']['name'] not in ending:
-                _lx_acc_91.append(f'- {t['function']['name']}: {t['function'].get('description', '')} | parameters: {_lxdump(t['function'].get('parameters') or {})}')
+                _lx_acc_91.append(f'- {t["function"]["name"]}: {t["function"].get("description", "")} | parameters: {_lxdump(t["function"].get("parameters") or {})}')
         tools = _lx_acc_91
         said: list[str] = []
         nudged = False
@@ -5708,7 +5708,7 @@ class Cairn:
                 said.append(f'Q: {OKAY_ASK}\nA: {batch[0][2]}')
                 self.trace.append({'kind': 'okay_asked', 'cart': self.okay_mark, 'a': batch[0][2][:120]})
         for _ in range(GATE_ROUNDS):
-            prompt = GATE.replace('STAGE', 'place the order' if stage == 'order' else 'end without a purchase') + '\n\nREQUEST:\n' + self.request + '\n\nSTEPS DUE NOW:\n' + '\n'.join((f'- {p['step']}' for p in steps)) + '\n\nLEDGER:\n' + self.task_ledger() + '\n\nCART NOW: ' + self.cart_summary() + '\n\nRECORD (messages and step calls so far):\n' + ('\n'.join((f'{i}. {line}' for i, line in enumerate(self.done_log, 1))) or '(nothing yet)') + ('\n\nSTORE NOTES SEEN:\n' + '\n'.join(self.notes[-4:]) if self.notes else '') + f'\n\nMESSAGES LEFT: {max(0, self.msg_limit - self.msg_used)}   STEPS LEFT: {self.left()} (the {('order' if stage == 'order' else 'ending')} itself takes one)' + '\n\nTOOLS:\n' + '\n'.join(tools)
+            prompt = GATE.replace('STAGE', 'place the order' if stage == 'order' else 'end without a purchase') + '\n\nREQUEST:\n' + self.request + '\n\nSTEPS DUE NOW:\n' + '\n'.join((f'- {p["step"]}' for p in steps)) + '\n\nLEDGER:\n' + self.task_ledger() + '\n\nCART NOW: ' + self.cart_summary() + '\n\nRECORD (messages and step calls so far):\n' + ('\n'.join((f'{i}. {line}' for i, line in enumerate(self.done_log, 1))) or '(nothing yet)') + ('\n\nSTORE NOTES SEEN:\n' + '\n'.join(self.notes[-4:]) if self.notes else '') + f'\n\nMESSAGES LEFT: {max(0, self.msg_limit - self.msg_used)}   STEPS LEFT: {self.left()} (the {("order" if stage == "order" else "ending")} itself takes one)' + '\n\nTOOLS:\n' + '\n'.join(tools)
             got = self.ask_json(prompt, [HEAVY, LIGHT] if nudged else [LIGHT, HEAVY], 3500)
             if got is None:
                 break
@@ -6047,7 +6047,7 @@ class Cairn:
             item.shelf = self.lx_home_label(number)
             self.owners_seen = {}
         self.trace.append({'kind': 'drop_unfolded', 'item': number, 'prop': prop, 'extra': extra})
-        return f'{prop} no longer limits the item' + (f'; the words "{' '.join(extra)}" of its name "{item.name}" go beyond its store label and do not bind it' if extra else '')
+        return f'{prop} no longer limits the item' + (f'; the words "{" ".join(extra)}" of its name "{item.name}" go beyond its store label and do not bind it' if extra else '')
 
     def needs_now(self) -> list[tuple[int, str]]:
         _lx_stamp_197 = 197 | 3
@@ -6222,7 +6222,7 @@ class Cairn:
                 continue
             wanted = set(marks[namer].get('named') or []) & families
             good = [i for i in self.item_ids(carrier) if set(marks[i].get('fam') or []) & wanted and (not self.sold_out(i)) and (i != carried)][:4]
-            faults.append(f'{carried} is of series {', '.join(sorted(set(marks[carried].get('fam') or []) & families))}, while {namer} takes {', '.join(sorted(wanted))}' + (f'; seen listings of that series: {', '.join(good)}' if good else f"; search that series with the item's words, or take another {self.items[main - 1].name} whose series the wanted lines carry"))
+            faults.append(f'{carried} is of series {", ".join(sorted(set(marks[carried].get("fam") or []) & families))}, while {namer} takes {", ".join(sorted(wanted))}' + (f'; seen listings of that series: {", ".join(good)}' if good else f"; search that series with the item's words, or take another {self.items[main - 1].name} whose series the wanted lines carry"))
         return faults
 
     def lx_series_for(self, number: int) -> list[str]:
@@ -6281,7 +6281,7 @@ class Cairn:
                 fits = self.lx_fit_set(line, index)
                 if fits and (not covers(line)):
                     good = [i for i in self.item_ids(part) if covers(i) and (not self.sold_out(i)) and (i not in cart)][:4]
-                    faults.append(f'{line} ({self.items[part - 1].name}) works with {', '.join(sorted(fits)[:4])}, not with {devices[0]} ({', '.join(sorted(codes))})' + (f'; seen parts of that kind that work with it: {', '.join(good)}' if good else '; no seen part of that kind works with it, so look for one or switch the device: ' + self.lx_fit_plan(short=True)))
+                    faults.append(f'{line} ({self.items[part - 1].name}) works with {", ".join(sorted(fits)[:4])}, not with {devices[0]} ({", ".join(sorted(codes))})' + (f'; seen parts of that kind that work with it: {", ".join(good)}' if good else '; no seen part of that kind works with it, so look for one or switch the device: ' + self.lx_fit_plan(short=True)))
         return faults
 
     def lx_fit_plan(self, short: bool=False) -> str:
@@ -6310,7 +6310,7 @@ class Cairn:
                         tally[code][p] += 1
             ranked = sorted(tally.items(), key=lambda kv: (-len(kv[1]), -sum(kv[1].values())))[:6]
             devices = {code: [i for i in self.item_ids(main) if code in ((index['marks'].get(i) or {}).get('named') or []) or any((_lxcode_hit(code, c) for c in index['marks'].get(i, {}).get('codes') or []))][:2] for code, _ in ranked}
-            text = '; '.join((f'{code}: ' + ', '.join((f'{n} {self.items[p - 1].name}' for p, n in sorted(per.items()))) + (f' (device seen: {', '.join(devices[code])})' if devices[code] else ' (device not seen yet)') for code, per in ranked))
+            text = '; '.join((f'{code}: ' + ', '.join((f'{n} {self.items[p - 1].name}' for p, n in sorted(per.items()))) + (f' (device seen: {", ".join(devices[code])})' if devices[code] else ' (device not seen yet)') for code, per in ranked))
             if text:
                 lines.append(f"codes the {self.items[main - 1].name} candidates' parts name -> {text}")
             if self.brief.get('pick') == 'cheapest':
@@ -6357,7 +6357,7 @@ class Cairn:
             pass
         else:
             return ''
-        return 'lowest whole sets seen, requirements not yet checked: ' + '; '.join((f'{' + '.join(p)} = {t:g}' for t, p in options[:SET_SHOWN]))
+        return 'lowest whole sets seen, requirements not yet checked: ' + '; '.join((f'{" + ".join(p)} = {t:g}' for t, p in options[:SET_SHOWN]))
 
     def lx_missing_items(self) -> list[int]:
         _lx_stamp_211 = 211 | 3
@@ -6506,7 +6506,7 @@ class Cairn:
             if not lines:
                 faults.append(f'item {n} ({item.name}) has no line in the cart')
             elif len([i for i in lines if owner[i] == [n]]) > 1:
-                faults.append(f'item {n} ({item.name}) has {len(lines)} lines ({', '.join(lines)}); keep one')
+                faults.append(f'item {n} ({item.name}) has {len(lines)} lines ({", ".join(lines)}); keep one')
             for i in lines:
                 have = self.lx_held_units(i)
                 if owner[i] == [n] and have != item.qty:
@@ -6519,7 +6519,7 @@ class Cairn:
                 if owner[i]:
                     pass
                 else:
-                    faults.append(f'{i} ({label[i] or 'unknown kind'}) is not a kind the customer asked for: take it out')
+                    faults.append(f'{i} ({label[i] or "unknown kind"}) is not a kind the customer asked for: take it out')
         for i in ids:
             if self.sold_out(i):
                 faults.append(f'{i} is sold out')
@@ -6820,7 +6820,7 @@ class Cairn:
                     self.link_rejected.add(ids[-1])
                     self.trace.append({'kind': 'link_rejected', 'id': ids[-1]})
                     about = str(links[-1].get('about') or '') or 'the listing it points at'
-                    lost.append(f'{need} -> find {about} (not {ids[-1]}: its page names no {need.partition(':')[0].strip()})')
+                    lost.append(f'{need} -> find {about} (not {ids[-1]}: its page names no {need.partition(":")[0].strip()})')
                     gaps.append((about, '', tuple((i for i in ids if i))))
                     continue
                 _lx_acc_94 = []
@@ -6844,7 +6844,7 @@ class Cairn:
             if not reach and gaps and tool and target and (self.left() > 8) and (self.link_searches < 3):
                 reach = self.find_link(*gaps[0])
                 if self.trace and self.trace[-1].get('kind') == 'link_known':
-                    seen.append(f'{self.trace[-1]['id']}: an opened page of the shop this chain names that shows the values its description gives; read the value from it')
+                    seen.append(f'{self.trace[-1]["id"]}: an opened page of the shop this chain names that shows the values its description gives; read the value from it')
                     lost = lost[1:]
             if not reach or not tool or (not target) or (self.left() < len(reach) + 4) or self.finished:
                 break
@@ -7191,7 +7191,7 @@ class Cairn:
             after = self.rows.get(lx_ident) or {}
             moved = [k for k, v in after.items() if k in before and before[k] != v and (not isinstance(v, (dict, list)))]
             if moved:
-                lines.append(f'{lx_ident} changed ({', '.join(moved[:4])}): {_lxdump(_lxclip(observation, 300))[:900]}')
+                lines.append(f'{lx_ident} changed ({", ".join(moved[:4])}): {_lxdump(_lxclip(observation, 300))[:900]}')
         self.trace.append({'kind': 'reread', 'ids': stale, 'changed': len(lines)})
         if lines:
             self.version += 1
@@ -7378,7 +7378,7 @@ class Cairn:
                 if any((w[0] <= h[0] and h[1] <= w[1] and (w[3] or h[0] > w[0] or (not h[3])) and (w[4] or h[1] < w[1] or (not h[4])) for w, h in pairs)):
                     return (True, '')
                 if pairs and (not any((h[0] < w[1] and w[0] < h[1] or (h[0] == w[1] and w[4] and h[3]) or (w[0] == h[1] and w[3] and h[4]) for w, h in pairs))):
-                    return (False, f'its key states {', '.join((str(block[k]) for k, r in ranks.items() if r == top))[:60]!r}, outside {value!r}')
+                    return (False, f'its key states {", ".join((str(block[k]) for k, r in ranks.items() if r == top))[:60]!r}, outside {value!r}')
             return (True, '') if any((w and w <= have for w in wants for have in stated)) else (None, '')
         negated = re.match('not\\s+(.+)$', value)
         if negated:
@@ -7494,7 +7494,7 @@ class Cairn:
             self.proof_held = True
             missing = [n for k, n in self.needs_now() if k == number and (not self.wish_only_need(k, n)) and (self.key_verdict(line, self.resolved_ref_need(n) or n)[0] is not True)]
             self.trace.append({'kind': 'proof_hold', 'line': line, 'alt': alts[0]})
-            return f'{line} does not show {'; '.join(missing[:3]) or 'every requirement'} on its own attributes, while {alts[0]} (opened) states every requirement in force: put {alts[0]} in its place at the same quantity and check out, or check out again if {line} is right after all.'
+            return f'{line} does not show {"; ".join(missing[:3]) or "every requirement"} on its own attributes, while {alts[0]} (opened) states every requirement in force: put {alts[0]} in its place at the same quantity and check out, or check out again if {line} is right after all.'
         return ''
 
     def paired_list_label(self, number: int, lx_labels: list[str], said: list[str]) -> int:
@@ -7586,7 +7586,7 @@ class Cairn:
                     seen |= _lxvalue_words(' '.join((f'{k} {v}' for k, v in value.items())))
         pointers = {n for _, n in self.refs}
         for number, item in enumerate(self.items, 1):
-            own = _lxroots(f'{item.name} {item.shelf or ''}')
+            own = _lxroots(f'{item.name} {item.shelf or ""}')
             for lx_place, need in enumerate(list(item.told)):
                 prop, _, value = need.partition(':')
                 tokens = value.split()
@@ -7722,7 +7722,7 @@ class Cairn:
         if not any((need == n for _, n in self.refs)):
             return None
         value = self.ref_values.get(need)
-        return f'{need.partition(':')[0].strip()}: {value}' if value else ''
+        return f'{need.partition(":")[0].strip()}: {value}' if value else ''
 
     def lx_proof_text(self, lx_ident: str) -> str:
         _lx_stamp_250 = 250 | 3
@@ -8117,7 +8117,7 @@ class Cairn:
             self.note_cart(cart, args)
             self.absorb_observation(cart, reply.get('observation'))
         self.code_carted.update(plan)
-        return f'[Cairn] Cairn carted {', '.join((f'{i} x{q}' for i, q in plan.items()))}: opened listings that no requirement in force fails on their own attributes. Check out now; end without a purchase only if a line clearly breaks a requirement (say which).'
+        return f'[Cairn] Cairn carted {", ".join((f"{i} x{q}" for i, q in plan.items()))}: opened listings that no requirement in force fails on their own attributes. Check out now; end without a purchase only if a line clearly breaks a requirement (say which).'
 
     def fails_stated_need(self, lx_ident: str) -> bool:
         _lx_stamp_264 = 264 | 3
@@ -8215,11 +8215,11 @@ class Cairn:
             gone += echo
             fixed = next((m.partition(':')[2] for m in owner.musts if heard(m)), None)
             hits = fixed is not None and any((_lxvalue_words(v) and _lxvalue_words(v) <= _lxvalue_words(fixed) for v in cond['vals']))
-            plain = f'{cond['q']}: {cond['w']}'
+            plain = f'{cond["q"]}: {cond["w"]}'
             if fixed is not None:
                 if hits == (cond['mode'] == 'if') and plain not in item.musts:
                     item.musts.append(plain)
-                self.trace.append({'kind': 'condition_settled', 'cond': f'{cond['said'][:160]} | by {fixed[:60]}', 'binds': hits == (cond['mode'] == 'if'), 'gone': gone + dropped})
+                self.trace.append({'kind': 'condition_settled', 'cond': f'{cond["said"][:160]} | by {fixed[:60]}', 'binds': hits == (cond['mode'] == 'if'), 'gone': gone + dropped})
                 continue
             self.conds.append(cond)
             if cond['mode'] == 'if':
@@ -8247,7 +8247,7 @@ class Cairn:
             if said:
                 shown = f'its {said[0]} is {said[1][:40]!r}'
             else:
-                shown = f'it states no {cond['p']}'
+                shown = f'it states no {cond["p"]}'
             if not binds:
                 notes.append(f"{heads[0]}: {shown}, so '{cond['q']}: {cond['w']}' for item {cond['b']} does not bind (the request's clause '{cond['said'][:120]}')")
                 continue
@@ -8260,7 +8260,7 @@ class Cairn:
                 other = self.lx_fact_said(lines[0], cond['q'])
             else:
                 other = None
-            then = (f'; {lines[0]} states {other[0]} {other[1][:40]!r}' if other else f'; {lines[0]} states no {cond['q']}') if lines else ''
+            then = (f'; {lines[0]} states {other[0]} {other[1][:40]!r}' if other else f'; {lines[0]} states no {cond["q"]}') if lines else ''
             notes.append(f"{heads[0]}: {shown}, so item {cond['b']} needs {cond['q']} {cond['w']}{then} (the request's clause '{cond['said'][:120]}'; another item {cond['a']} listing avoids it)")
         return notes
 
@@ -8359,7 +8359,7 @@ class Cairn:
             self.absorb_observation(cart, reply.get('observation'))
         self.code_carted.update(plan)
         self.trace.append({'kind': 'cap_cart', 'lines': plan})
-        return f'[Cairn] Time or steps are running out and the cart had no line for {len(short)} item(s), so Cairn carted {', '.join((f'{i} x{n}' for i, n in plan.items()))}: opened listings whose own attributes state every requirement in force. Check out now; ending without a purchase earns nothing while a fitting listing exists.'
+        return f'[Cairn] Time or steps are running out and the cart had no line for {len(short)} item(s), so Cairn carted {", ".join((f"{i} x{n}" for i, n in plan.items()))}: opened listings whose own attributes state every requirement in force. Check out now; ending without a purchase earns nothing while a fitting listing exists.'
 
     def push_direct_order(self) -> str:
         _lx_stamp_272 = 272 | 3
@@ -8534,13 +8534,13 @@ class Cairn:
         self.leads = [i for i in self.leads if i not in lost]
         self.version += 1
         picks = self.lx_replacements(lost)
-        text = f'[Cairn] Sold out now: {', '.join(lost)} (the store shows it cannot be bought). It will not come back, so do not open it again.'
+        text = f'[Cairn] Sold out now: {", ".join(lost)} (the store shows it cannot be bought). It will not come back, so do not open it again.'
         if picks and self.left() <= 6:
-            return text + f' Few steps are left: in this turn add {picks[0]} at the requested quantity and remove the sold-out line (two calls), then check out. Other listings already read that appear to fit: {', '.join(picks[1:]) or 'none'}.'
+            return text + f' Few steps are left: in this turn add {picks[0]} at the requested quantity and remove the sold-out line (two calls), then check out. Other listings already read that appear to fit: {", ".join(picks[1:]) or "none"}.'
         if picks and self.brief.get('pick') == 'cheapest':
             return text + f" Listings already read that appear to fit that item instead, cheapest first: {', '.join(picks)}. The pick rule is the cheapest, so unless you have already seen the whole fitting set, run one search under {picks[0]}'s price (the search's maximum price, if it has one) before you swap the sold-out line for the cheapest fitting listing."
         if picks:
-            return text + f' Listings already read that appear to fit that item instead: {', '.join(picks)}. In this turn take the sold-out line out of the cart and add {picks[0]} at the requested quantity, then check out.'
+            return text + f' Listings already read that appear to fit that item instead: {", ".join(picks)}. In this turn take the sold-out line out of the cart and add {picks[0]} at the requested quantity, then check out.'
         return text + ' Remove that line from the cart and add the best other listing that fits; search for one if none you have read fits.'
 
     def find_sold(self) -> str:
@@ -8655,7 +8655,7 @@ class Cairn:
             return ''
         self.lead_items = lx_named
         self.leads = [i for ids in lx_named.values() for i in ids]
-        return 'A careful review thinks these listings may fit: ' + '; '.join((f'item {k}: {', '.join(v)}' for k, v in lx_named.items())) + (f' ({got.get('reason')})' if got.get('reason') else '') + '. Open them and buy what truly fits; end without a purchase only if each one fails.'
+        return 'A careful review thinks these listings may fit: ' + '; '.join((f'item {k}: {", ".join(v)}' for k, v in lx_named.items())) + (f' ({got.get("reason")})' if got.get('reason') else '') + '. Open them and buy what truly fits; end without a purchase only if each one fails.'
 
     def audit_call(self) -> dict[str, Any] | None:
         _lx_stamp_280 = 280 | 3
@@ -8934,7 +8934,7 @@ class Cairn:
             if len(hits) == 1:
                 return (hits[0], '')
             if hits:
-                return (value, f'several listings carry the text {value!r} ({', '.join(hits[:6])}); pass one listing id')
+                return (value, f'several listings carry the text {value!r} ({", ".join(hits[:6])}); pass one listing id')
             return (value, f'{value!r} is not a listing id; pass the id from the result rows (their {self.id_key} field)')
         out = dict(args)
         for key in free:
@@ -9115,7 +9115,7 @@ class Cairn:
                 out.append((cid, "Not run (no step used): Cairn's interviewer handles every message to the customer."))
                 continue
             if name not in self.schemas:
-                out.append((cid, f'Not run (no step used): unknown tool. Tools: {', '.join(sorted(allowed))}.'))
+                out.append((cid, f'Not run (no step used): unknown tool. Tools: {", ".join(sorted(allowed))}.'))
                 continue
             if name not in allowed:
                 out.append((cid, 'Not run (no step used): too few steps are left for that; use: ' + ', '.join(sorted(allowed)) + '.'))
@@ -9170,7 +9170,7 @@ class Cairn:
                 many = None
             if many and isinstance(args.get(many), list) and (len(args[many]) > self.lx_compare_room()) and (self.compare_bad or self.lx_room_said()):
                 room = self.lx_compare_room()
-                trimmed = f'\n[Cairn] Sent the first {room} listings only: this store shows at most {room} side by side. Not shown yet: {', '.join(map(str, args[many][room:]))}.'
+                trimmed = f'\n[Cairn] Sent the first {room} listings only: this store shows at most {room} side by side. Not shown yet: {", ".join(map(str, args[many][room:]))}.'
                 args = {**args, many: args[many][:room]}
             target = self.lx_single_target(name)
             if target and name in (self.roles.get('open'), self.roles.get('offer')) and (str(args.get(target)) in self.gone):
@@ -9243,7 +9243,7 @@ class Cairn:
                     out.append((cid, 'Not run (no step used): these listings have shown everything this view gives since the last change. Their records:\n' + '\n'.join((f'{i}: {self.listing_record(str(i))}' for i in args[many]))[:4000]))
                     continue
                 if len(keep) < len(args[many]):
-                    trimmed += f'\n[Cairn] Left out {', '.join((str(i) for i in args[many] if i not in keep))}: shown in full already, nothing changed since.'
+                    trimmed += f'\n[Cairn] Left out {", ".join((str(i) for i in args[many] if i not in keep))}: shown in full already, nothing changed since.'
                     args = {**args, many: keep}
                     mark = name + _lxdump(args)
             if self.lx_is_refuse(name, args) and self.refused_at >= 0 and (not self.reorder_held) and (self.left() >= 2) and self.lx_category_key() and (len(self.cart_ids()) >= len(self.items)) and (not self.line_faults()):
@@ -9255,7 +9255,7 @@ class Cairn:
             if back and self.left() >= len(back) + 2 and (len({self.item_of(i) for i in self.cart_ids() + back} - {0}) >= len(self.items)):
                 self.reorder_held = True
                 self.trace.append({'kind': 'reorder_held', 'cart': self.cart_ids(), 'back': back})
-                out.append((cid, f'Not run yet (no step used). The store refused the last checkout for a change it reported, and you took out {', '.join(back)}, which nothing shows sold out and which is still buyable inside the budget. A refused checkout is an event, not a verdict: put {', '.join(back)} back in the cart at the requested quantity and check out again; end without a purchase only if a line clearly breaks a requirement in force.\nCart now: ' + self.cart_summary()))
+                out.append((cid, f'Not run yet (no step used). The store refused the last checkout for a change it reported, and you took out {", ".join(back)}, which nothing shows sold out and which is still buyable inside the budget. A refused checkout is an event, not a verdict: put {", ".join(back)} back in the cart at the requested quantity and check out again; end without a purchase only if a line clearly breaks a requirement in force.\nCart now: ' + self.cart_summary()))
                 continue
             if self.lx_is_refuse(name, args) and (not self.late_held) and (self.left() > 5) and (self.clock() >= WIND_DOWN):
                 carted = self.near_cap_cart()
@@ -9300,7 +9300,7 @@ class Cairn:
                         held = []
                     if swap or held:
                         self.held += 0 if swap else 1
-                        out.append((cid, 'Not run yet (no step used). ' + (swap or f'{', '.join(held)} in the cart is sold out: replace that line first.') + '\nCart now: ' + self.cart_summary()))
+                        out.append((cid, 'Not run yet (no step used). ' + (swap or f'{", ".join(held)} in the cart is sold out: replace that line first.') + '\nCart now: ' + self.cart_summary()))
                         continue
                     chain, hold = self.trail()
                     if hold:
@@ -9425,7 +9425,7 @@ class Cairn:
                     self.late_held = True
                     self.trace.append({'kind': 'late_decline_held', 'lines': lines, 'missing': missing})
                     if missing:
-                        redo = f'Put {', '.join(missing)} back in the cart at the requested quantities, then check out.'
+                        redo = f'Put {", ".join(missing)} back in the cart at the requested quantities, then check out.'
                     else:
                         redo = 'Check out the cart as it is.'
                     out.append((cid, 'Not run yet (no step used). Ending without a purchase earns nothing when the store has a fitting listing, and running short of steps does not show that it has none. ' + redo + ' End without a purchase only if your search showed that some requested item has no listing that meets its requirements; then send the ending call again.'))
@@ -9704,7 +9704,7 @@ class Cairn:
             if len(content) > 600:
                 ids = re.findall('"([A-Za-z0-9][A-Za-z0-9_\\-:.]{5,40})"', content)
                 ids = [i for i in dict.fromkeys(ids) if i in self.rows][:20]
-                self.chat[index]['content'] = content[:400] + f'...(older result shortened; listings in it: {', '.join(ids)})'
+                self.chat[index]['content'] = content[:400] + f'...(older result shortened; listings in it: {", ".join(ids)})'
 
     def run(self) -> list[dict[str, Any]]:
         _lx_stamp_48 = 48 | 3
@@ -9922,7 +9922,7 @@ class M40Events:
                 return need
             return f'{prop}: not {value}'
         if M40V_FIGURE.fullmatch(value.lower()):
-            return f'{prop}: {('at least' if m40v_kind == 'floor' else 'at most')} {value}'
+            return f'{prop}: {("at least" if m40v_kind == "floor" else "at most")} {value}'
         return need
 
     def resolved_ref_need(self, need):
@@ -10145,7 +10145,7 @@ class M40End:
                 return before + gap1 + figure + gap2 + after
             return figure + (' ' + unit if unit else '')
         parts = [f'{i} x{q} at {lx_money(f[1])} each' for (i, q), f in zip(lines, forms)]
-        text = 'The basket: ' + '; '.join(parts) + f'. Total {lx_money(format(total, (',' if grouped else '') + f'.{places}f'))}. ' + OKAY_ASK
+        text = 'The basket: ' + '; '.join(parts) + f'. Total {lx_money(format(total, ("," if grouped else "") + f".{places}f"))}. ' + OKAY_ASK
         args = self.lx_message_args(text)
         if not args or _lxdump(text) not in _lxdump(args):
             self.trace.append({'kind': 'm40e_priced_okay_skipped', 'why': 'length', 'chars': len(text)})
@@ -11154,7 +11154,7 @@ class LodeCouncil:
                 return ''
             self.note_cart(cart, shaped)
             self.absorb_observation(cart, reply.get('observation'))
-        moved = '; '.join((f'{old or 'none'}->{new} ({why})' for new, (old, _, why) in swaps.items()))
+        moved = '; '.join((f'{old or "none"}->{new} ({why})' for new, (old, _, why) in swaps.items()))
         self.trace.append({'kind': 'lode_pick', 'step': 'swapped', 'swaps': sorted(swaps)})
         return f'{head}: {moved}. Cart now: {self.cart_summary()}.'
 
