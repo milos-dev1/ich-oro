@@ -35,6 +35,7 @@ def _bare() -> agent.S40:
     ep.lode_guard_rounds = 0
     ep.lode_rescue_rounds = 0
     ep.lode_guard_broadened = set()
+    ep.lode_probed = set()
     ep.lode_guard_asked = False
     ep.lode_rescue_asked = False
     ep.lode_flagged = []
@@ -184,3 +185,130 @@ def test_regex_token_pattern_rewritten():
     assert "def final_verify_pass" in src
     assert "def gap_guard" in src
     assert "def ensure_nonempty_cart" in src
+
+
+def _facts_row(title: str, facts: dict[str, str], price: int = 10) -> dict:
+    return {"title": title, "price": price, "category": "widgets", "facts": facts}
+
+
+def _shop(request: str, rows: dict[str, dict]) -> agent.S40:
+    ep = _bare()
+    ep.request = request
+    ep.items = [_item("widget", "widgets", 1, [])]
+    ep.rows = dict(rows)
+    ep.full = dict(rows)
+    ep.seen_order = list(rows)
+    ep.item_ids = lambda number: list(ep.seen_order)  # type: ignore[method-assign]
+    ep.item_of = lambda ident: 1  # type: ignore[method-assign]
+    ep.needs_now = lambda: []  # type: ignore[method-assign]
+    ep.wish_only_need = lambda number, need: False  # type: ignore[method-assign]
+    return ep
+
+
+def test_stem_hit_keeps_codes_exact_but_stems_words():
+    ep = _bare()
+    heard = {"zx9", "energy", "lighting", "lumens"}
+    assert ep._lode_stem_hit("zx9", heard)
+    assert not ep._lode_stem_hit("zx19", heard)
+    assert not ep._lode_stem_hit("zx90", {"zx9000", "zx9"})
+    assert ep._lode_stem_hit("light", heard)
+    assert ep._lode_stem_hit("lumen", heard)
+    assert not ep._lode_stem_hit("wat", heard)
+
+
+def test_key_words_split_camel_snake_and_dash():
+    assert agent._lode_key_words("casLatency") == ["cas", "latency"]
+    assert agent._lode_key_words("pitch_angle-max") == ["pitch", "angle", "max"]
+    assert agent._lode_key_words("grip type") == ["grip", "type"]
+
+
+def test_field_clash_rejects_camel_key_with_other_code():
+    request = "Need a gizmo with zx9 torque, that one spec matters."
+    ep = _shop(
+        request,
+        {
+            "p-fit00000001": _facts_row("gizmo A", {"torqueClass": "zx9", "finish": "matte"}),
+            "p-bad00000002": _facts_row("gizmo B", {"torqueClass": "zx19", "finish": "matte"}),
+        },
+    )
+    assert not ep.lode_field_clash("p-fit00000001")
+    assert ep.lode_field_clash("p-bad00000002")
+    assert ep.lode_slot_miss("p-bad00000002", 1)
+    assert ep.unfit("p-bad00000002", 1)
+
+
+def test_slot_miss_uses_peer_values_when_key_is_unnamed():
+    request = "One flux coil, refurbished please. Refurbished only, nothing else."
+    ep = _shop(
+        request,
+        {
+            "p-new00000001": _facts_row("flux coil", {"condition": "new unboxed", "turns": "40"}),
+            "p-ref00000002": _facts_row("flux coil", {"condition": "refurbished", "turns": "40"}),
+        },
+    )
+    assert ep.lode_slot_miss("p-new00000001", 1)
+    assert not ep.lode_slot_miss("p-ref00000002", 1)
+    assert not ep.proven("p-new00000001", 1)
+
+
+def test_slot_miss_ignores_one_off_chatter_words():
+    ep = _shop(
+        "Starting a new rotation soon, one flux coil please.",
+        {
+            "p-use00000001": _facts_row("flux coil", {"condition": "used", "turns": "40"}),
+            "p-new00000002": _facts_row("flux coil", {"condition": "new", "turns": "40"}),
+        },
+    )
+    assert not ep.lode_slot_miss("p-use00000001", 1)
+    assert not ep.lode_slot_miss("p-new00000002", 1)
+
+
+def test_variant_phrase_drops_codes_and_own_fact_values():
+    ep = _shop(
+        "any",
+        {
+            "p-new00000001": {
+                "title": "FLUX COIL kit ( 40 turn ) new unboxed [QX1234]",
+                "category": "widgets",
+                "price": 5,
+                "facts": {"condition": "new unboxed", "turns": "40"},
+            }
+        },
+    )
+    ep.lx_title_key = lambda: "title"  # type: ignore[method-assign]
+    phrase = ep.lode_variant_phrase("p-new00000001")
+    assert "QX1234" not in phrase
+    assert "unboxed" not in phrase.lower()
+    assert phrase.startswith("FLUX COIL kit")
+
+
+def test_probe_siblings_runs_once_and_only_for_silent_briefs():
+    ep = _shop(
+        "refurbished flux coil",
+        {
+            "p-new00000001": {
+                "title": "FLUX COIL kit new unboxed [QX1234]",
+                "category": "widgets",
+                "price": 5,
+                "facts": {"condition": "new unboxed", "turns": "40"},
+            }
+        },
+    )
+    ep.lx_title_key = lambda: "title"  # type: ignore[method-assign]
+    ep.left = lambda: 30  # type: ignore[method-assign]
+    queries: list[str] = []
+
+    def widen(number, phrase=""):
+        queries.append(phrase)
+        return ["p-sib00000002"]
+
+    ep.lode_widen_once = widen  # type: ignore[method-assign]
+    assert ep.lode_probe_siblings("p-new00000001", 1, 3) == ["p-sib00000002"]
+    assert ep.lode_probe_siblings("p-new00000001", 1, 3) == []
+    assert queries == ["FLUX COIL kit"]
+    ep2 = _shop("flux coil", {"p-new00000001": dict(ep.rows["p-new00000001"])})
+    ep2.lx_title_key = lambda: "title"  # type: ignore[method-assign]
+    ep2.left = lambda: 30  # type: ignore[method-assign]
+    ep2.needs_now = lambda: [(1, "condition: refurbished")]  # type: ignore[method-assign]
+    ep2.lode_widen_once = widen  # type: ignore[method-assign]
+    assert ep2.lode_probe_siblings("p-new00000001", 1, 3) == []

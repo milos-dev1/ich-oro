@@ -17,6 +17,11 @@ def _lode_need_parts(need: str) -> tuple[str, str]:
     return (prop.strip().lower(), rest.strip().lower())
 
 
+def _lode_key_words(key: Any) -> list[str]:
+    spaced = re.sub('([a-z0-9])([A-Z])', '\\1 \\2', str(key))
+    return re.findall('[a-z0-9]+', re.sub('[_\\-]+', ' ', spaced).lower())
+
+
 class LodeCouncil:
     """Final-pick, no-match guard, lane relay, call/spend governor, empty-cart safety."""
 
@@ -27,6 +32,7 @@ class LodeCouncil:
         self.lode_guard_rounds = 0
         self.lode_rescue_rounds = 0
         self.lode_guard_broadened: set[int] = set()
+        self.lode_probed: set[str] = set()
         self.lode_guard_asked = False
         self.lode_rescue_asked = False
         self.lode_flagged: list[int] = []
@@ -49,6 +55,13 @@ class LodeCouncil:
     def _lode_heard(self) -> set[str]:
         return set(re.findall('[a-z0-9]+', (getattr(self, 'request', None) or '').lower()))
 
+    def _lode_stressed(self) -> set[str]:
+        """Words the request says more than once: restated needs, not passing chatter."""
+        seen: dict[str, int] = {}
+        for w in re.findall('[a-z0-9]+', (getattr(self, 'request', None) or '').lower()):
+            seen[w] = seen.get(w, 0) + 1
+        return {w for w, n in seen.items() if n >= 2}
+
     def _lode_stem_hit(self, word: str, heard: set[str]) -> bool:
         if not word:
             return False
@@ -56,8 +69,10 @@ class LodeCouncil:
             return True
         if len(word) < 4:
             return False
+        if any((c.isdigit() for c in word)):
+            return False
         for h in heard:
-            if len(h) >= 4 and (h.startswith(word) or word.startswith(h)):
+            if len(h) >= 4 and h.isalpha() and (h.startswith(word) or word.startswith(h)):
                 return True
         return False
 
@@ -74,7 +89,7 @@ class LodeCouncil:
         for key, raw in block.items():
             if not isinstance(raw, str) or not raw.strip():
                 continue
-            kwords = [w for w in re.findall('[a-z0-9]+', re.sub(r'[_\-]+', ' ', str(key).lower())) if len(w) >= 3]
+            kwords = [w for w in _lode_key_words(key) if len(w) >= 3]
             sig = [w for w in kwords if len(w) >= 4]
             if not sig:
                 continue
@@ -103,6 +118,7 @@ class LodeCouncil:
         heard = self._lode_heard()
         if not heard:
             return False
+        stressed = self._lode_stressed()
         block = dict(_lxfact_block(self.full.get(ident) or {}) or {})
         peers: dict[str, set[str]] = {}
         ids = list(self.item_ids(number)) if number and hasattr(self, 'item_ids') else []
@@ -121,7 +137,8 @@ class LodeCouncil:
                 continue
             mine = raw.strip().lower()
             mine_tok = _lode_tokens(mine)
-            covered = [alt for alt in alts if _lode_tokens(alt) and _lode_tokens(alt) <= heard]
+            linked = any((self._lode_stem_hit(w, heard) for w in _lode_key_words(key) if len(w) >= 4))
+            covered = [alt for alt in alts if _lode_tokens(alt) and _lode_tokens(alt) <= heard and (linked or _lode_tokens(alt) <= stressed)]
             if not covered:
                 continue
             if mine_tok and mine_tok <= heard:
@@ -247,6 +264,33 @@ class LodeCouncil:
         except Exception as err:
             self.trace.append({'kind': 'lode_open_fail', 'id': ident, 'error': str(err)[:120]})
 
+    def lode_live_needs(self, number: int) -> list[str]:
+        return [need for n, need in self.needs_now() if n == number and not self.wish_only_need(n, need)]
+
+    def lode_variant_phrase(self, ident: str) -> str:
+        """Headline of a listing without bracketed codes or its own fact values: variants of one product share it."""
+        title = self.title_key()
+        head = str((self.rows.get(ident) or {}).get(title) or '') if title else ''
+        own: set[str] = set()
+        for raw in (_lxfact_block(self.full.get(ident) or {}) or {}).values():
+            if isinstance(raw, str):
+                own.update(re.findall('[0-9a-z]+', raw.lower()))
+        kept = [w for w in re.sub(r'\[[^\]]*\]', ' ', head).split() if w.strip('()&:,;').lower() not in own]
+        return ' '.join(kept[:14]) if len(kept) >= 2 else ''
+
+    def lode_probe_siblings(self, ident: str, number: int, keep: int) -> list[str]:
+        """Silent briefs prove nothing from needs, so look for sibling variants before trusting a pick."""
+        if ident in self.lode_probed or self.lode_live_needs(number):
+            return []
+        self.lode_probed.add(ident)
+        phrase = self.lode_variant_phrase(ident)
+        if not phrase or phrase in self.lode_probed or self.left() <= keep + 5:
+            return []
+        self.lode_probed.add(phrase)
+        fresh = self.lode_widen_once(number, phrase)
+        self.trace.append({'kind': 'lode_siblings', 'id': ident, 'fresh': fresh[:6]})
+        return fresh
+
     def lode_choose(self, number: int, keep: int) -> dict[str, Any]:
         pool = self.lode_pool(number)
         line = next((i for i in self.cart_ids() if self.item_of(i) == number), None)
@@ -266,6 +310,8 @@ class LodeCouncil:
                 continue
             winner = ident
             break
+        if winner and self.lode_probe_siblings(winner, number, keep):
+            return self.lode_choose(number, keep)
         line_bad = False
         line_verdict = None
         if line:
@@ -341,12 +387,13 @@ class LodeCouncil:
                 out.append(number)
         return out
 
-    def lode_widen_once(self, number: int) -> list[str]:
-        plan = self.value_template() if hasattr(self, 'value_template') else None
+    def lode_widen_once(self, number: int, phrase: str = '') -> list[str]:
+        plan = self.value_template()
         item = self.items[number - 1]
-        phrase = (item.name or item.shelf or '').strip()
-        # Core product phrase only (drop long attribute tails).
-        phrase = ' '.join(phrase.split()[:4])
+        if not phrase:
+            phrase = (item.name or item.shelf or '').strip()
+            # Core product phrase only (drop long attribute tails).
+            phrase = ' '.join(phrase.split()[:4])
         if not plan or not phrase or self.left() <= self.tail() + 3:
             return []
         tool, base, field = plan
