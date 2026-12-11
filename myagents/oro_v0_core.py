@@ -12,7 +12,7 @@ import json
 import random
 import re
 import time
-from typing import Any
+from typing import Any, NamedTuple
 
 from src.agent.proxy_client import ProxyClient
 
@@ -62,6 +62,10 @@ _LANE_ORDER = {
     "switch": ("light",),
     "fill": ("light", "heavy"),
     "repair": ("light",),
+    "probe_plan": ("heavy", "light", "spare"),
+    "probe_hear": ("heavy", "light"),
+    "review": ("light",),
+    "sweep": ("light",),
 }
 _CALL_CAP = 40
 _DETERMINISTIC_OPS = frozenset({"open", "add", "view", "probe", "buy", "decline", "ask", "compare"})
@@ -75,6 +79,10 @@ _ROLE_BUDGET = {
     "switch": 2,
     "fill": 12,
     "repair": 3,
+    "probe_plan": 1,
+    "probe_hear": 3,
+    "review": 4,
+    "sweep": 3,
 }
 
 _ID_EXACT = re.compile(r"p-[0-9a-fA-F]{6,}\Z")
@@ -352,6 +360,671 @@ _GUIDE_DECIDE = (
     "Do not invent identifiers."
 )
 
+ATTR_READ_CONTRACT = (
+    "When a listing field names the same trait as a stated need, that field decides fit: "
+    "key spellings and synonyms match; one list element is enough; units may differ in wording "
+    "but not in meaning; a longer phrase may contain the needed words. "
+    "A key that repeats the product kind plus the trait still counts. "
+    "A field for a different trait on the same item does not decide the need "
+    "(for example handle shade versus body shade). "
+    "If no attribute names the trait, the title, description, or another field may carry the value; "
+    "a bare number with no trait name decides nothing. "
+    "A category label may imply kind constraints and must match the item kind. "
+    "Rules about avoiding some other product's value are met unless this record shows that value. "
+    "Sold-out rows and rows above the money cap never fit."
+)
+
+ROW_SNIFF_CONTRACT = (
+    "You see search-result summaries only; full attribute pages were not opened. "
+    "For one shopping line, judge each summary against its requirements using the reading rules below. "
+    "A row breaks a requirement when its text shows a conflicting value or a different product kind. "
+    "A row meets a requirement when its text shows a matching value. "
+    "Silence on a requirement is neither met nor broken; do not judge price, stock, or budget here. "
+    "Omit rows that neither break nor meet anything. "
+    'Return one JSON object only: {"breaks": [ids], "met": {"<id>": <count of requirements visibly met>}}.'
+)
+
+BASKET_REVIEW_CONTRACT = (
+    "You are the final reader before checkout. Decide whether the planned basket really serves the shopper. "
+    "Judge every planned listing from its FULL record, at the planned quantity, against the needs in force for its item. "
+    "A need that the record neither confirms nor contradicts stays open and does not fail the basket. "
+    "Fail the basket only when a record states the opposite of a need, shows the wrong kind of product, "
+    "or lacks a value that its own fields should carry for a need. "
+    "Needs tagged as copied across products are judged against that source product's record. "
+    "Stock and money flags come from code and are final. "
+    "When the shopper wants the cheapest, most, or least, a listing under OTHER LISTINGS SEEN that fits every need "
+    "and wins on that measure is better. A better listing may also be one that avoids a need the planned one breaks. "
+    "Use ok true whenever you are unsure. "
+    'Reply with one JSON object only: {"ok": true|false, "problems": ["short reason"], '
+    '"bad": [ids of planned listings that fail], "better": [ids from OTHER LISTINGS SEEN, best first]}.'
+)
+
+REFUSE_SWEEP_CONTRACT = (
+    "The shopper is about to be told that nothing in the store fits. Before that happens, look for a listing that does. "
+    "Records marked FULL are complete pages. Records marked HIT are search rows only, so a HIT is never failed "
+    "for a need its row simply does not mention. "
+    "For each item still without a listing, name up to four ids under fits, cheapest first, whose records break no need in force; "
+    "a need counts as broken only when the record states the opposite or shows another kind of product. "
+    "Needs tagged as answered by the buyer or copied across products are firm and are never waved away. "
+    "A need tagged as parsed from request text may go under set_aside only when it plainly belongs to a different item "
+    "or merely repeats another need; give item, requirement (the need text as listed) and quote "
+    "(the exact words of REQUEST that show this). Money, stock and price rules are never set aside. "
+    "Under open, name up to six HIT ids worth a full page read when no fit is clear yet. "
+    'Reply with one JSON object only: {"fits": {"<item number>": [ids]}, '
+    '"set_aside": [{"item": <number>, "requirement": "...", "quote": "..."}], "open": [ids], "reason": "short"}. '
+    "For a single-item request use item number 1."
+)
+
+
+class NeedRecord(NamedTuple):
+    line_idx: int
+    text: str
+    origin: str
+
+
+class RowSniffVerdict(NamedTuple):
+    met_count: int
+    breaks: bool
+
+
+def provenance_tag(origin: str) -> str:
+    labels = {
+        "firm_request": "parsed from request text",
+        "shopper_turn": "answered by the buyer",
+        "cross_listing": "copied across products",
+    }
+    return labels.get(origin, "parsed from request text")
+
+
+def line_force_pairs(line: "Line", line_idx: int = 1) -> list[tuple[int, str]]:
+    out: list[tuple[int, str]] = []
+    for need in list(line.hard_musts or []) + list(line.musts or []) + list(line.prefs or []):
+        if need in line.dropped:
+            continue
+        out.append((line_idx, need))
+    for need in line.told:
+        if need not in line.dropped:
+            out.append((line_idx, need))
+    return out
+
+
+def format_force_ledger(
+    session: "Session",
+    *,
+    tags: bool = False,
+    line: "Line | None" = None,
+) -> str:
+    plan = session.plan or {}
+    parts: list[str] = []
+    many = len(session.lines) > 1
+    for number, item in enumerate(session.lines, 1):
+        if line is not None and item is not line:
+            continue
+        live = [
+            need
+            for need in list(item.hard_musts or []) + list(item.musts or []) + list(item.prefs or []) + list(item.told)
+            if need not in item.dropped
+        ]
+        tagged = []
+        for need in live:
+            suffix = f" [{provenance_tag(item.need_origin.get(need, 'firm_request'))}]" if tags else ""
+            tagged.append(f"{need}{suffix}")
+        head = f"item {number}: {item.label}" if many else f"item: {item.label}"
+        if item.category:
+            head += f" (store label: {item.category})"
+        head += f", quantity {item.qty}"
+        req = "; ".join(tagged) if tagged else "none beyond the product kind"
+        parts.append(f"{head}; requirements: {req}")
+    budget = plan.get("budget")
+    if isinstance(budget, dict) and budget.get("amount") is not None:
+        scope = budget.get("scope") or "total"
+        parts.append(f"money cap: {budget['amount']} ({scope})")
+    pick = str(plan.get("pick") or "any")
+    if pick == "cheapest":
+        parts.append("pick policy: lowest price among fits")
+    elif pick in ("most", "least"):
+        parts.append(f"pick policy: {pick} among fits")
+    else:
+        parts.append("pick policy: any fit")
+    if plan.get("in_stock_only", True) is not False:
+        parts.append("in stock only")
+    return "\n".join(f"- {part}" for part in parts)
+
+
+def frozen_need_key(line: "Line", line_idx: int = 1) -> tuple[str, ...]:
+    return tuple(sorted({text for _idx, text in line_force_pairs(line, line_idx)}))
+
+
+def parse_row_sniff_blob(content: Any) -> dict[str, RowSniffVerdict] | None:
+    parsed = parse_json_blob(content) if isinstance(content, str) else content
+    if not isinstance(parsed, dict):
+        return None
+    breaks_raw = parsed.get("breaks")
+    met_raw = parsed.get("met")
+    if breaks_raw is None and met_raw is None:
+        return None
+    out: dict[str, RowSniffVerdict] = {}
+    if isinstance(met_raw, dict):
+        for ident, count in met_raw.items():
+            try:
+                n = int(count)
+            except (TypeError, ValueError):
+                n = 0
+            out[str(ident)] = RowSniffVerdict(max(0, n), False)
+    if isinstance(breaks_raw, list):
+        for ident in breaks_raw:
+            out[str(ident)] = RowSniffVerdict(0, True)
+    return out
+
+
+def row_sniff_record(prod: "Product", *, limit: int = 480) -> dict[str, Any]:
+    row = compact_row(prod, needs=None, within_cap=True, request="")
+    row.pop("within_cap", None)
+    blob = json.dumps(row, default=str)
+    if len(blob) > limit:
+        blob = blob[:limit]
+    try:
+        return json.loads(blob)
+    except json.JSONDecodeError:
+        return {"id": prod.id, "name": row.get("name"), "attrs": row.get("attrs")}
+
+
+# Shopper interview contracts (fresh wording; ≤2 ask messages total).
+PROBE_PLAN_CONTRACT = (
+    "You select which product attributes a shopping agent should ask about. "
+    "Shoppers keep a few unspoken preferences; a question only reveals one when it names "
+    "that exact property. Naming a property the shopper does not care about wastes part of a message. "
+    "You receive the request, each item with constraints already fixed by the request, and a "
+    "numbered list of attribute keys seen on opened listing pages (how often they appear and sample values). "
+    "An unspoken preference may use a property that no listed key names. "
+    "Order picks as: (1) anything the request itself wants checked with the shopper, "
+    "(2) properties the request's story hints at without giving a value, "
+    "(3) common buyer-facing keys on that item's opened pages. "
+    "Skip identifiers, options/variants, aisle/category names, brand/seller/maker fields, and keys "
+    "whose values are already fixed by the request. "
+    "label is the full plain property name only (no example values). "
+    'Choose up to COUNT properties per item, best first. Reply with one JSON object only: '
+    '{"ask": [{"item": <item number>, "label": "...", "hint": "short story words or empty"}]}.'
+)
+
+PROBE_HEAR_CONTRACT = (
+    "A shopping agent asked the shopper. Read each answer and reply with one JSON object only:\n"
+    '{"needs": [{"item": <item number>, "need": "property: constraint", '
+    '"points": true when the value must be copied across products, else false}], '
+    '"drop": [{"item": <item number>, "property": "requirement the shopper now gives up"}], '
+    '"free": [{"item": <item number>, "property": "..."}], '
+    '"crowded": [<question numbers whose answer objects to how many things were asked at once>]}\n'
+    "needs: every firm preference an answer states, with the exact value or limit. "
+    "Copy the value wording from the answer. "
+    "free: properties the shopper said they do not mind about. "
+    "crowded: only when the answer is about asking fewer questions at a time, not about the product."
+)
+
+# Fresh exclusion patterns for probe lane keys (not Wren regex paste).
+_PROBE_SKIP_KEY = re.compile(
+    r"(?i)\b(?:"
+    r"options?|variants?|skus?|asins?|upcs?|eans?|barcodes?|"
+    r"aisles?|names?|titles?|brands?|sellers?|makers?|vendors?|manufacturers?|"
+    r"shops?|stores?|merchants?|"
+    r"\bids?\b|codes?|listing[_ -]?ids?|product[_ -]?ids?|"
+    r"warrant\w*|urls?|links?|images?|photos?"
+    r")\b"
+)
+_PROBE_CATCHALL = re.compile(
+    r"(?i)^(?!.*\b(?:types?|styles?|kinds?|shapes?)\b).*\b(?:"
+    r"features?|functions?|highlights?|detail(?:s)?|"
+    r"descriptions?|includ\w*|accessor\w*|extras?|misc\w*"
+    r")\b"
+)
+
+
+def _probe_key_words(name: str) -> str:
+    return re.sub(r"\s+", " ", re.sub(r"[_\-]+", " ", str(name or "")).strip().lower())
+
+
+def key_table_v0(session: "Session") -> list[tuple[str, str, int, list[str]]]:
+    """Attribute keys from opened full pages only, grouped by line category/label."""
+
+    groups: dict[str, dict[str, Any]] = {}
+    for line in session.lines:
+        label = (line.category or line.label or "listings").strip() or "listings"
+        for prod in line.pool.values():
+            if not prod.opened or not prod.nested:
+                continue
+            group = groups.setdefault(label, {"n": 0, "keys": {}})
+            group["n"] += 1
+            seen: set[str] = set()
+            for key, value in prod.nested.items():
+                name = _probe_key_words(plain_key(key) or key)
+                if not name or name in seen:
+                    continue
+                if identity_key(key) or _PROBE_SKIP_KEY.search(name):
+                    continue
+                seen.add(name)
+                slot = group["keys"].setdefault(name, {"n": 0, "values": []})
+                slot["n"] += 1
+                text = str(value).strip().lower()
+                if text and text not in slot["values"] and len(text) <= 40:
+                    slot["values"].append(text[:40])
+    table: list[tuple[str, str, int, list[str]]] = []
+    for label, group in sorted(groups.items(), key=lambda kv: -kv[1]["n"]):
+        kept = 0
+        for name, slot in sorted(group["keys"].items(), key=lambda kv: (-kv[1]["n"], len(kv[0]))):
+            values = [v for v in slot["values"] if v][:4]
+            if not values:
+                continue
+            mean = sum(len(v) for v in values) / max(1, len(values))
+            if mean > 40:
+                continue
+            table.append((label, name, int(slot["n"]), values))
+            kept += 1
+            if kept >= 12:
+                break
+    return table
+
+
+def _probe_owner(session: "Session", label: str) -> int:
+    plain = _probe_key_words(label)
+    for number, line in enumerate(session.lines, 1):
+        own = _probe_key_words(line.category or line.label or "")
+        if own and (own == plain or own in plain or plain in own):
+            return number
+    return 1 if len(session.lines) == 1 else 0
+
+
+def lane_keys_v0(
+    session: "Session",
+    number: int,
+    table: list[tuple[str, str, int, list[str]]],
+) -> list[str]:
+    """Deterministic probe keys for one line: open needs first, catch-alls last."""
+
+    if number < 1 or number > len(session.lines):
+        return []
+    line = session.lines[number - 1]
+    known = {_probe_key_words(split_constraint(m)[0] or m) for m in list(line.musts) + list(line.told)}
+    known |= {_probe_key_words(m) for m in line.dropped}
+    rows = [
+        (name, carried, values)
+        for label, name, carried, values in table
+        if _probe_owner(session, label) in (0, number)
+    ]
+    if len(session.lines) == 1 and not rows:
+        rows = [(name, carried, values) for _label, name, carried, values in table]
+    every = [
+        name
+        for name, _carried, _values in rows
+        if not any(
+            known_name and (_probe_key_words(name) == known_name or known_name in _probe_key_words(name))
+            for known_name in known
+            if known_name
+        )
+    ]
+    primary = [name for name in every if not _PROBE_CATCHALL.search(name)]
+    catch = [name for name in every if _PROBE_CATCHALL.search(name)]
+    return primary + catch
+
+
+def plan_probe_lanes(session: "Session", count: int) -> dict[int, list[str]]:
+    """Plan ≤count probe properties per line from opened keys + model picks."""
+
+    table = key_table_v0(session)
+    known_lines: list[str] = []
+    for number, line in enumerate(session.lines, 1):
+        live = [m for m in list(line.hard_musts or []) + list(line.musts or []) if m not in line.dropped]
+        known_lines.append(
+            f"item {number}: {line.label} — already fixed: " + ("; ".join(live) if live else "nothing")
+        )
+    listing: list[str] = []
+    last = None
+    for index, (label, name, carried, values) in enumerate(table, 1):
+        if label != last:
+            listing.append(f"category {label!r}:")
+            last = label
+        tag = " [several traits bundled — ask late]" if _PROBE_CATCHALL.search(name) else ""
+        listing.append(f"  {index}. {name} (on {carried}): " + " | ".join(values) + tag)
+    limit = max(1, int(count))
+    prompt = (
+        PROBE_PLAN_CONTRACT.replace("COUNT", str(limit))
+        + "\n\nREQUEST:\n"
+        + (session.query or "")
+        + "\n\nITEMS:\n"
+        + "\n".join(known_lines)
+        + "\n\nATTRIBUTE KEYS SEEN:\n"
+        + ("\n".join(listing) if listing else "(no opened attribute pages yet)")
+    )
+    plan: dict[str, Any] = {}
+    if table and not session._capped():
+        data = session._complete(
+            "probe_plan",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        parsed = parse_json_blob((message_of(data).get("content") if data else "") or "")
+        if isinstance(parsed, dict):
+            plan = parsed
+    lanes: dict[int, list[str]] = {n: [] for n in range(1, len(session.lines) + 1)}
+    raw_ask = plan.get("ask") if isinstance(plan.get("ask"), list) else []
+    for pick in raw_ask:
+        if not isinstance(pick, dict):
+            continue
+        try:
+            number = int(pick.get("item") or 1)
+        except (TypeError, ValueError):
+            number = 1
+        number = min(max(1, number), len(session.lines))
+        label = re.split(r"\s+(?:and|or)\s+|[/,;(]", str(pick.get("label") or ""))[0].strip().rstrip("?.")
+        label = _probe_key_words(label)
+        if not label or len(label.split()) > 5:
+            continue
+        if _PROBE_SKIP_KEY.search(label):
+            continue
+        if all(_probe_key_words(other) != label for other in lanes[number]):
+            lanes[number].append(label)
+    for number in lanes:
+        for key in lane_keys_v0(session, number, table):
+            if all(_probe_key_words(key) != _probe_key_words(other) for other in lanes[number]):
+                lanes[number].append(key)
+        head = [x for x in lanes[number] if not _PROBE_CATCHALL.search(_probe_key_words(x))]
+        tail = [x for x in lanes[number] if _PROBE_CATCHALL.search(_probe_key_words(x))]
+        lanes[number] = (head + tail)[: max(1, limit)]
+    return lanes
+
+
+class ShopperProbe:
+    """At most two shopper messages: plan attribute lanes, ask one property, hear answers."""
+
+    def __init__(self, session: "Session") -> None:
+        self.session = session
+        self.planned = False
+        self.lanes: dict[int, list[str]] = {}
+        self.used: dict[int, set[str]] = {}
+        self.pending: tuple[int, str, str] | None = None  # line number, property, question text
+        self.crowded_retry = False
+
+    def message_cap(self) -> int:
+        try:
+            cap = int((self.session.plan or {}).get("message_cap") or 0)
+        except (TypeError, ValueError):
+            cap = 0
+        return max(0, min(2, cap, int(self.session.ask_target or 0) or 2))
+
+    def opened_pages(self) -> int:
+        return sum(
+            1
+            for line in self.session.lines
+            for prod in line.pool.values()
+            if prod.opened and prod.nested
+        )
+
+    def ready(self) -> bool:
+        session = self.session
+        if session.ask_tool is None or session._time_low() or session.endgame:
+            return False
+        if session.asks_sent >= self.message_cap():
+            return False
+        if not session.lines:
+            return False
+        opened = self.opened_pages()
+        need = 3 * len(session.lines)
+        if opened >= need:
+            return True
+        share = max(4, session.max_steps // 3)
+        return session.step >= share and opened >= max(1, len(session.lines))
+
+    def ensure_lanes(self) -> None:
+        if self.planned:
+            return
+        self.planned = True
+        remain = max(0, self.message_cap() - self.session.asks_sent)
+        if remain <= 0:
+            self.lanes = {}
+            return
+        self.lanes = plan_probe_lanes(self.session, max(1, remain))
+        self.used = {n: set() for n in self.lanes}
+
+    def _samples(self, number: int, label: str) -> list[str]:
+        want = _probe_key_words(label)
+        settled = " ".join(self.session.lines[number - 1].musts).lower()
+        for _cat, name, _n, values in key_table_v0(self.session):
+            if _probe_key_words(name) == want:
+                return [v for v in values if v and v not in settled and len(v) <= 30][:2]
+        return []
+
+    def _question_text(self, number: int, label: str) -> str | None:
+        line = self.session.lines[number - 1]
+        product = product_phrase(line.label, self.session.query) or line.label
+        if not product:
+            return None
+        samples = self._samples(number, label)
+        if samples and len(samples) >= 2:
+            text = f"What {label} would you like for the {product}, for example {samples[0]} or {samples[1]}?"
+        else:
+            text = f"What {label} would you like for the {product}?"
+        clipped = clip_text(shopper_text(text), self.session.ask_param)
+        return clipped or None
+
+    def next_intent(self, line: "Line") -> dict[str, Any] | None:
+        # GRAFT:SHOPPER_PROBE
+        if not self.ready():
+            return None
+        if line.open_at < len(line.opens) or not line.paging_done:
+            return None
+        self.ensure_lanes()
+        try:
+            number = self.session.lines.index(line) + 1
+        except ValueError:
+            return None
+        for label in list(self.lanes.get(number) or []):
+            mark = _probe_key_words(label)
+            if mark in self.used.get(number, set()):
+                continue
+            if any(_probe_key_words(split_constraint(t)[0] or t) == mark for t in line.told):
+                self.used.setdefault(number, set()).add(mark)
+                continue
+            text = self._question_text(number, label)
+            if not text:
+                self.used.setdefault(number, set()).add(mark)
+                continue
+            self.used.setdefault(number, set()).add(mark)
+            self.pending = (number, label, text)
+            self.session.question_props[_probe_key_words(label) or "probe"] = (
+                self.session.question_props.get(_probe_key_words(label) or "probe", 0) + 1
+            )
+            return {
+                "op": "ask",
+                "tool": self.session.ask_tool.name,
+                "text": text,
+                "line": line,
+                "probe": True,
+                "probe_label": label,
+            }
+        # Fall through: try another line's lane when this line is exhausted.
+        for other_n, labels in self.lanes.items():
+            if other_n == number:
+                continue
+            other = self.session.lines[other_n - 1]
+            if other.open_at < len(other.opens) or not other.paging_done:
+                continue
+            for label in labels:
+                mark = _probe_key_words(label)
+                if mark in self.used.get(other_n, set()):
+                    continue
+                text = self._question_text(other_n, label)
+                if not text:
+                    continue
+                self.used.setdefault(other_n, set()).add(mark)
+                self.pending = (other_n, label, text)
+                return {
+                    "op": "ask",
+                    "tool": self.session.ask_tool.name,
+                    "text": text,
+                    "line": other,
+                    "probe": True,
+                    "probe_label": label,
+                }
+        return None
+
+    def absorb(self, line: "Line", obs: Any) -> bool:
+        """Hear a probe reply into told/musts. True when this reply belonged to the probe."""
+
+        pending = self.pending
+        self.pending = None
+        if pending is None:
+            return False
+        number, label, question = pending
+        if number < 1 or number > len(self.session.lines):
+            return True
+        target = self.session.lines[number - 1]
+        reply = longest_string(obs)
+        if not reply:
+            return True
+        heard = self._hear([(number, question, reply)])
+        self._apply_heard(heard, fallback_line=target, fallback_label=label, reply=reply)
+        return True
+
+    def _hear(self, sent: list[tuple[int, str, str]]) -> dict[str, Any]:
+        session = self.session
+        if session._capped() or not sent:
+            return {}
+        items = "\n".join(f"item {n}: {line.label}" for n, line in enumerate(session.lines, 1))
+        block = "\n".join(
+            f"{i}. (about item {n}) Q: {q}\nA: {a}" for i, (n, q, a) in enumerate(sent, 1)
+        )
+        prompt = (
+            f"{PROBE_HEAR_CONTRACT}\n\nITEMS:\n{items}\n\nQUESTIONS AND ANSWERS:\n{block}"
+        )
+        data = session._complete(
+            "probe_hear",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        parsed = parse_json_blob((message_of(data).get("content") if data else "") or "")
+        return parsed if isinstance(parsed, dict) else {}
+
+    def _apply_heard(
+        self,
+        heard: dict[str, Any],
+        *,
+        fallback_line: "Line",
+        fallback_label: str,
+        reply: str,
+    ) -> None:
+        session = self.session
+        grew = False
+        needs = heard.get("needs") if isinstance(heard.get("needs"), list) else []
+        for entry in needs:
+            if not isinstance(entry, dict):
+                continue
+            raw_need = str(entry.get("need") or "").strip()
+            if not raw_need:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            if number < 1 or number > len(session.lines):
+                line = fallback_line
+            else:
+                line = session.lines[number - 1]
+            origin = "cross_listing" if entry.get("points") is True else "shopper_turn"
+            if raw_need not in line.told:
+                line.told.append(raw_need)
+            line.need_origin[raw_need] = origin
+            if raw_need not in line.musts and raw_need not in line.dropped:
+                line.musts.append(raw_need)
+            if raw_need not in line.hard_musts and origin == "shopper_turn":
+                line.hard_musts.append(raw_need)
+            grew = True
+        for entry in heard.get("drop") if isinstance(heard.get("drop"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            prop = str(entry.get("property") or "").strip()
+            if not prop:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            line = session.lines[number - 1] if 1 <= number <= len(session.lines) else fallback_line
+            gone = prop.split(":", 1)[0].strip().lower()
+            hit = [
+                m
+                for m in list(line.musts) + list(line.told) + list(line.hard_musts)
+                if _probe_key_words(split_constraint(m)[0] or m) == _probe_key_words(gone)
+            ]
+            for m in hit:
+                line.dropped.add(m)
+            if hit:
+                line.musts = [m for m in line.musts if m not in line.dropped]
+                line.hard_musts = [m for m in line.hard_musts if m not in line.dropped]
+                grew = True
+        for entry in heard.get("free") if isinstance(heard.get("free"), list) else []:
+            if not isinstance(entry, dict):
+                continue
+            prop = str(entry.get("property") or "").strip()
+            if not prop:
+                continue
+            try:
+                number = int(entry.get("item") or 0)
+            except (TypeError, ValueError):
+                number = 0
+            line = session.lines[number - 1] if 1 <= number <= len(session.lines) else fallback_line
+            gone = prop.split(":", 1)[0].strip().lower()
+            loose = [
+                m
+                for m in list(line.musts)
+                if m not in line.dropped and _probe_key_words(split_constraint(m)[0] or m) == _probe_key_words(gone)
+            ]
+            for m in loose:
+                line.dropped.add(m)
+            if loose:
+                line.musts = [m for m in line.musts if m not in line.dropped]
+                grew = True
+        crowded = bool(heard.get("crowded"))
+        if not needs and not crowded and reply and not reply_relaxes(reply):
+            # Thin fallback when the hear model is silent but the answer is usable.
+            value = reply.strip()
+            if 1 <= len(value.split()) <= 8 and not fallback_dont_care(value):
+                need = f"{fallback_label}: {value[:80]}"
+                if need not in fallback_line.told:
+                    fallback_line.told.append(need)
+                fallback_line.need_origin[need] = "shopper_turn"
+                if need not in fallback_line.musts:
+                    fallback_line.musts.append(need)
+                if need not in fallback_line.hard_musts:
+                    fallback_line.hard_musts.append(need)
+                grew = True
+        if crowded and not self.crowded_retry and session.asks_sent < self.message_cap():
+            self.crowded_retry = True
+            # Allow one more single-property ask within the hard cap.
+            for line in session.lines:
+                line.asked = False
+        if grew:
+            session.plan_version = int(getattr(session, "plan_version", 0) or 0) + 1
+            for line in session.lines:
+                if line.told:
+                    line.chosen = None
+                    line.decide = None
+                    line.decide_done = False
+                    line.decide_fallback = False
+                    line.row_sniff.clear()
+                    if getattr(line, "_row_sniff_key", None) is not None:
+                        line._row_sniff_key = None  # type: ignore[attr-defined]
+                    # May re-search with the new shopper values.
+                    if session._advance_phrasing(line):
+                        line.paging_done = False
+                        line.exhausted = False
+
+
 _MEANINGS = frozenset({"buy", "stop", "add", "remove", "text", "other"})
 _ROLE_NAMES = frozenset(
     {
@@ -530,6 +1203,10 @@ class Line:
         self.decide_fallback = False
         self.decide_exclude: set[str] = set()
         self.decide_rerun = 0
+        self.told: list[str] = []
+        self.dropped: set[str] = set()
+        self.need_origin: dict[str, str] = {}
+        self.row_sniff: dict[str, RowSniffVerdict] = {}
 
 
 class RepeatGuard:
@@ -4520,6 +5197,26 @@ class Session:
         self.veto_counts: dict[str, int] = {}
         self.drop_reasons: dict[str, int] = {}
         self.decide_reruns = 0
+        self.open_mark: set[str] = set()
+        self.row_sniffs = 0
+        self.pages_primed = 0
+        self.basket_reviews = 0
+        self.refuse_sweeps = 0
+        self.set_asides = 0
+        self.better_switches = 0
+        self.plan_version = 0
+        self.basket_review_key = ""
+        self.basket_verdicts: dict[str, bool] = {}
+        self.basket_switched: set[str] = set()
+        self.review_rejected: set[str] = set()
+        self.review_picks: list[str] = []
+        self.refuse_candidates: list[str] = []
+        self.refuse_sweep_marks: set[str] = set()
+        self.refuse_open_rounds = 0
+        self.sweep_adopted: set[str] = set()
+        self.sweep_trusted: set[str] = set()
+        self._replan_depth = 0
+        self.shopper_probe = ShopperProbe(self)
         self._bind_pointers()
 
     def _bind_pointers(self) -> None:
@@ -4726,6 +5423,13 @@ class Session:
                     "veto_counts": dict(self.veto_counts),
                     "drop_reasons": dict(self.drop_reasons),
                     "decide_ok": len(self.decide_ok),
+                    "row_sniffs": self.row_sniffs,
+                    "pages_primed": self.pages_primed,
+                    "basket_reviews": self.basket_reviews,
+                    "refuse_sweeps": self.refuse_sweeps,
+                    "set_asides": self.set_asides,
+                    "better_switches": self.better_switches,
+                    "asks_sent": self.asks_sent,
                 },
             )
         except Exception:
@@ -5252,9 +5956,11 @@ class Session:
         self._attach_requirements()
         cap = self.plan["message_cap"]
         if self.ask_tool and cap > 0 and self.lines:
-            self.ask_target = min(cap, 3, max(1, len(self.lines)))
+            # GRAFT:SHOPPER_PROBE — hard cap of two shopper messages.
+            self.ask_target = min(2, cap, max(1, len(self.lines)))
         else:
             self.ask_target = 0
+        self.shopper_probe = ShopperProbe(self)
     def _line_text(self, line: Line) -> str:
         """The request sentences that talk about this line. A lone line takes the whole request."""
 
@@ -5312,6 +6018,7 @@ class Session:
                 line.hard_musts = list(line.musts)
             for line in self.lines:
                 self._ground_line(line)
+            self._stamp_need_origins()
             return
         sentences = _sentence_parts(self.query) or [self.query]
         for line in self.lines:
@@ -5347,6 +6054,13 @@ class Session:
             line.hard_musts = list(line.musts)
         for line in self.lines:
             self._ground_line(line)
+        self._stamp_need_origins()
+
+    def _stamp_need_origins(self) -> None:
+        for line in self.lines:
+            for need in list(line.musts) + list(line.hard_musts):
+                if need not in line.need_origin:
+                    line.need_origin[need] = "firm_request"
 
     def _cap_quantities(self) -> None:
         caps: list[int] = []
@@ -5486,13 +6200,18 @@ class Session:
                 ids = line.compares[0]
                 return {"op": "compare", "tool": self.compare_tool.name, "ids": ids, "line": line}
             self._ensure_decided(line)
+            # GRAFT:SHOPPER_PROBE — interview lanes (Part C worker)
+            probe_intent = self.shopper_probe.next_intent(line)
+            if probe_intent is not None:
+                return probe_intent
             if (
                 line.decide
                 and line.decide.get("action") == "ask"
                 and self.ask_tool
                 and not line.asked
                 and not self._time_low()
-                and self.asks_sent < 1
+                and self.asks_sent < self.ask_target
+                and self.asks_sent < 2
             ):
                 question = self._decide_question(line)
                 if question:
@@ -5568,12 +6287,16 @@ class Session:
         if swap is not None:
             return swap
         if self._ready_to_buy():
+            if not self._buy_cleared():
+                return self._replan()
             mode = self._finish_value("buy") if self.finish_tool and self.buy_tool is self.finish_tool else None
             if self.finish_tool and self.buy_tool is self.finish_tool and mode is None and self._needs_finish_enum():
                 return None
             note = self._sentence("buy")
             return {"op": "buy", "tool": self.buy_tool.name, "mode": mode, "note": note, "text": note}
         if self._ready_to_decline():
+            if self._sweep_gate():
+                return self._replan()
             question = self._stop_question()
             if question is not None:
                 return question
@@ -5583,10 +6306,14 @@ class Session:
                 if line.pool and line.chosen is None:
                     line.chosen = self._choose(line)
             if any(line.held for line in self.lines) and self.buy_tool and not self.buy_blocked:
+                if not self._buy_cleared():
+                    return self._replan()
                 mode = self._finish_value("buy") if self.buy_tool is self.finish_tool else None
                 note = self._sentence("buy")
                 return {"op": "buy", "tool": self.buy_tool.name, "mode": mode, "note": note, "text": note}
             if self._all_paged() and self._may_decline():
+                if self._sweep_gate():
+                    return self._replan()
                 question = self._stop_question()
                 if question is not None:
                     return question
@@ -5658,13 +6385,20 @@ class Session:
             line.held and line.chosen and (line.chosen.id in self.recover_ids or self._qualifies(line.chosen, line))
             for line in self.lines
         ):
-            bought = self._buy_intent()
-            if bought is not None:
-                return bought
+            if self._buy_cleared():
+                bought = self._buy_intent()
+                if bought is not None:
+                    return bought
+            else:
+                repair = self._remove_repair()
+                if repair is not None:
+                    return repair
         if self.buy_tool is None:
             zero = self._next_zero()
             if zero is not None and zero.name not in self.terminal_tried:
                 return {"op": "probe", "tool": zero.name}
+        if self._sweep_gate():
+            return self._replan(closing=True)
         question = self._stop_question()
         if question is not None:
             return question
@@ -5769,6 +6503,8 @@ class Session:
             return False
         if prod.id in self.decide_ok:
             kind = self._buy_veto_kind(prod, line)
+            if kind == "contradiction" and prod.id in self.sweep_trusted:
+                kind = None
             if kind or prod.id in line.blocked:
                 if kind:
                     self._log_veto(kind, prod)
@@ -6044,6 +6780,499 @@ class Session:
             return {"op": "ask", "tool": self.ask_tool.name, "text": question, "line": line}
         return None
 
+    def _replan(self, closing: bool = False) -> dict[str, Any] | None:
+        if self._replan_depth >= 2:
+            return None
+        self._replan_depth += 1
+        try:
+            return self._close_intent() if closing else self._plan()
+        finally:
+            self._replan_depth -= 1
+
+    @staticmethod
+    def _as_list(value: Any) -> list[Any]:
+        if isinstance(value, list):
+            return value
+        if isinstance(value, str) and value.strip():
+            return [value]
+        return []
+
+    def _ask_json(self, role: str, contract: str, body: str, lanes: tuple[str, ...] | None = None) -> dict[str, Any] | None:
+        data = self._complete(
+            role,
+            [{"role": "system", "content": contract}, {"role": "user", "content": body}],
+            None,
+            None,
+            lanes,
+        )
+        content = (message_of(data).get("content") if data else "") or ""
+        parsed = parse_json_blob(content)
+        return parsed if isinstance(parsed, dict) else None
+
+    def _listing_record(self, prod: Product, line: Line, limit: int = 1100) -> str:
+        fields: dict[str, str] = {}
+        for key, value in {**prod.shorts, **prod.nested}.items():
+            if isinstance(value, str) and value.strip() and not _nullish(value):
+                fields[str(key)[:40]] = value.strip()[:80]
+            if len(fields) >= 28:
+                break
+        body: dict[str, Any] = {
+            "id": prod.id,
+            "price": prod.price,
+            "in_stock": prod.stock is not False and not notes_say_sold_out(prod),
+            "within_cap": bool(self._affordable(prod, line)),
+            "fields": fields,
+        }
+        prose = " ".join(text for text in prod.texts if isinstance(text, str))[:240]
+        if prose:
+            body["text"] = prose
+        return json.dumps(body, default=str)[:limit]
+
+    def _pick_unusable(self, prod: Product, line: Line) -> bool:
+        """Stock, money, and structured field clash are decided by code, never by a reader."""
+
+        if prod.id in line.blocked or prod.id in self.review_rejected:
+            return True
+        return self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash")
+
+    def _trust_pick(self, line: Line, prod: Product, why: str) -> None:
+        line.blocked.discard(prod.id)
+        line.decide_exclude.discard(prod.id)
+        self.decide_ok.add(prod.id)
+        self.recover_ids.add(prod.id)
+        self.sweep_trusted.add(prod.id)
+        line.decide = self._buy_from_prod(line, prod, why)
+        line.decide_done = True
+        line.decide_fallback = False
+
+    def _install_pick(self, line: Line, prod: Product) -> None:
+        old = line.chosen
+        if old is not None and old.id == prod.id:
+            return
+        self._trust_pick(line, prod, "second reader pick")
+        if old is not None and (line.held or self.cart.get(old.id, 0) > 0):
+            line.swap_to = prod
+            line.swap_phase = "remove"
+            line.held = True
+            line.chosen = old
+            return
+        line.chosen = prod
+        line.held = False
+
+    def _pinned_pick(self, line: Line) -> Product | None:
+        for pid in list(self.review_picks) + list(self.refuse_candidates):
+            prod = line.pool.get(pid)
+            if prod is None or prod.id in line.blocked or prod.id in self.review_rejected:
+                continue
+            if self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash"):
+                continue
+            return prod
+        return None
+
+    def _cart_repairable(self) -> bool:
+        if self.cart_tool is None:
+            return False
+        return self.cart_style == "basket" or self._remove_verb() is not None
+
+    def _basket_prompt(self, picks: list[tuple[int, Line]]) -> str:
+        planned = "\n".join(
+            f"item {number}: {line.chosen.id} x{line.qty}" for number, line in picks if line.chosen is not None
+        )
+        records: list[str] = []
+        notes: list[str] = []
+        for number, line in picks:
+            prod = line.chosen
+            if prod is None:
+                continue
+            records.append(f"item {number} FULL {self._listing_record(prod, line)}")
+            kind = self._buy_veto_kind(prod, line)
+            if kind:
+                notes.append(f"{prod.id}: code reports {kind}")
+        chosen_ids = {line.chosen.id for _n, line in picks if line.chosen is not None}
+        others: list[str] = []
+        for number, line in picks:
+            seen = 0
+            for prod in list(line.pool.values())[::-1]:
+                if prod.id in chosen_ids or prod.id in self.review_rejected or prod.id in line.blocked:
+                    continue
+                if prod.stock is False or not self._affordable(prod, line) or (prod.anchor and not prod.from_search):
+                    continue
+                if not prod.opened and seen >= 3:
+                    continue
+                others.append(f"item {number} {'FULL' if prod.opened else 'HIT'} {self._listing_record(prod, line, 520)}")
+                seen += 1
+                if seen >= 6:
+                    break
+        text = (
+            f"{ATTR_READ_CONTRACT}\n\nREQUEST:\n{(self.query or '')[:1500]}\n\n"
+            f"NEEDS IN FORCE (tags show the source of each need):\n{format_force_ledger(self, tags=True)}\n\n"
+            f"PLANNED BASKET:\n{planned}\n\nFULL RECORDS OF THE PLANNED LISTINGS:\n" + "\n".join(records)
+        )
+        if notes:
+            text += "\n\nCODE NOTES:\n" + "\n".join(notes)
+        if others:
+            text += "\n\nOTHER LISTINGS SEEN:\n" + "\n".join(others[:12])
+        return text
+
+    def _read_basket(self, picks: list[tuple[int, Line]], lanes: tuple[str, ...]) -> dict[str, Any] | None:
+        parsed = self._ask_json("review", BASKET_REVIEW_CONTRACT, self._basket_prompt(picks), lanes)
+        if parsed is None:
+            return None
+        ok = parsed.get("ok")
+        if isinstance(ok, str):
+            ok = {"true": True, "false": False}.get(ok.strip().lower())
+        if not isinstance(ok, bool):
+            return None
+        return {
+            "ok": ok,
+            "problems": [str(item)[:160] for item in self._as_list(parsed.get("problems"))][:5],
+            "bad": [str(item).strip() for item in self._as_list(parsed.get("bad"))],
+            "better": [str(item).strip() for item in self._as_list(parsed.get("better"))],
+        }
+
+    def review_basket_once(self) -> bool:
+        """One reader pass over the staged basket. False means do not buy yet; the picks were changed."""
+
+        picks = [(number, line) for number, line in enumerate(self.lines, 1) if line.chosen is not None]
+        if not picks or len(picks) != len(self.lines):
+            return True
+        cart_ids = sorted(line.chosen.id for _n, line in picks if line.chosen is not None)
+        key = "|".join(cart_ids) + "#" + str(self.plan_version)
+        self.basket_review_key = key
+        if key in self.basket_verdicts:
+            return self.basket_verdicts[key]
+        self.basket_verdicts[key] = True
+        if not (
+            self.basket_reviews < 3
+            and self.calls <= _CALL_CAP - 4
+            and not self._time_low()
+            and self.max_steps - self.step >= 5
+            and self.budget.allow("review")
+        ):
+            return True
+        self.basket_reviews += 1
+        first = self._read_basket(picks, ("light",))
+        if first is None or first["ok"]:
+            return True
+        if not (self.calls <= _CALL_CAP - 2 and self.budget.allow("review")):
+            return True
+        second = self._read_basket(picks, ("heavy",))
+        if second is None or second["ok"]:
+            return True
+        if any(line.held for _n, line in picks) and not self._cart_repairable():
+            return True
+        self.basket_verdicts[key] = False
+        self._apply_basket_fail(picks, key, second, first)
+        return False
+
+    def _apply_basket_fail(
+        self,
+        picks: list[tuple[int, Line]],
+        key: str,
+        verdict: dict[str, Any],
+        earlier: dict[str, Any],
+    ) -> None:
+        in_cart = {line.chosen.id for _n, line in picks if line.chosen is not None}
+        bad = {pid for pid in verdict["bad"] + earlier["bad"] if pid in in_cart} or set(in_cart)
+        better = [pid for pid in verdict["better"] + earlier["better"] if pid not in in_cart]
+        may_switch = key not in self.basket_switched
+        for _number, line in picks:
+            old = line.chosen
+            if old is None or old.id not in bad:
+                continue
+            self.review_rejected.add(old.id)
+            line.blocked.add(old.id)
+            line.decide_exclude.add(old.id)
+            self.decide_ok.discard(old.id)
+            self.recover_ids.discard(old.id)
+            old.confirmed = False
+            alt: Product | None = None
+            if may_switch:
+                for pid in better:
+                    prod = line.pool.get(pid)
+                    if prod is not None and not self._pick_unusable(prod, line) and self._buy_veto_kind(prod, line) is None:
+                        alt = prod
+                        break
+                if alt is not None:
+                    self.better_switches += 1
+                    self.basket_switched.add(key)
+                    may_switch = False
+                    if alt.id not in self.review_picks:
+                        self.review_picks.append(alt.id)
+            if alt is None:
+                alt = self._choose(line)
+                if alt is not None and (alt.id == old.id or self._pick_unusable(alt, line)):
+                    alt = None
+            held = line.held or self.cart.get(old.id, 0) > 0
+            if alt is not None:
+                self._trust_pick(line, alt, "second reader pick")
+            if held:
+                line.swap_to = alt
+                line.swap_phase = "remove"
+                line.held = True
+                line.chosen = old
+            else:
+                line.chosen = alt
+                line.held = False
+
+    def _buy_cleared(self) -> bool:
+        try:
+            return self.review_basket_once()
+        except Exception:
+            return True
+
+    def _need_norm(self, text: Any) -> str:
+        return " ".join(_TOKEN.findall(str(text or "").lower()))
+
+    def _aside_target(self, line: Line, said: str, quote: str) -> str | None:
+        norm = self._need_norm(said)
+        if not norm:
+            return None
+        live = [
+            need
+            for need in list(line.hard_musts or []) + list(line.musts or []) + list(line.prefs or []) + list(line.told)
+            if isinstance(need, str) and need not in line.dropped
+        ]
+        hits = []
+        for need in live:
+            have = self._need_norm(need)
+            if have and (have == norm or (len(norm) >= 6 and (norm in have or have in norm))):
+                hits.append(need)
+        if not hits:
+            return None
+        for need in hits:
+            if bound_kind(need) or line.need_origin.get(need, "firm_request") != "firm_request":
+                return None
+        proof = self._need_norm(quote)
+        if len(proof) < 4 or proof not in self._need_norm(self.query):
+            return None
+        shown = tokens(proof)
+        if not any(same_word(word, shown) for word in content_words(hits[0])):
+            return None
+        return hits[0]
+
+    def _drop_need(self, line: Line, need: str) -> None:
+        line.dropped.add(need)
+        line.musts = [item for item in line.musts if item not in line.dropped]
+        line.hard_musts = [item for item in line.hard_musts if item not in line.dropped]
+        line.prefs = [item for item in line.prefs if item not in line.dropped]
+        line.slot_cache = None
+        line.vocab_cache = None
+        line.full_cache = None
+        line.row_sniff.clear()
+        line._row_sniff_key = None  # type: ignore[attr-defined]
+        for prod in line.pool.values():
+            prod.claim_cache = {}
+        self.plan_version += 1
+        self.set_asides += 1
+
+    def apply_set_aside(self, entries: Any) -> set[int]:
+        """Apply request-sourced waivers that the request text itself proves. Returns items whose fits must be discarded."""
+
+        refused: set[int] = set()
+        count = len(self.lines)
+        for entry in self._as_list(entries)[:6]:
+            if not isinstance(entry, dict):
+                continue
+            match = re.search(r"\d+", str(entry.get("item") if entry.get("item") is not None else ""))
+            number = int(match.group()) if match else None
+            if number is not None and not 1 <= number <= count:
+                number = None
+            if number is None and count == 1:
+                number = 1
+            numbers = [number] if number is not None else list(range(1, count + 1))
+            applied = False
+            for index in numbers:
+                line = self.lines[index - 1]
+                need = self._aside_target(line, str(entry.get("requirement") or ""), str(entry.get("quote") or ""))
+                if need is None:
+                    refused.add(index)
+                    continue
+                self._drop_need(line, need)
+                applied = True
+            if not applied:
+                refused.update(numbers)
+        return refused
+
+    def _sweep_needy(self) -> list[tuple[int, Line]]:
+        needy: list[tuple[int, Line]] = []
+        for number, line in enumerate(self.lines, 1):
+            if line.held and line.chosen is not None and line.chosen.id not in line.blocked:
+                continue
+            if self._choose(line) is None:
+                needy.append((number, line))
+        return needy
+
+    def _sweep_mark(self) -> str:
+        parts = []
+        for line in self.lines:
+            opened = sum(1 for prod in line.pool.values() if prod.opened)
+            chosen = line.chosen.id if line.chosen is not None else ""
+            parts.append(f"{len(line.pool)}:{opened}:{len(line.blocked)}:{len(line.dropped)}:{chosen}")
+        return "|".join(parts) + "#" + str(self.plan_version)
+
+    def _sweep_prompt(self, needy: list[tuple[int, Line]]) -> str | None:
+        full: list[str] = []
+        hits: list[str] = []
+        used = 0
+        for number, line in needy:
+            usable = [
+                prod
+                for prod in list(line.pool.values())[::-1]
+                if prod.stock is not False
+                and not notes_say_sold_out(prod)
+                and prod.id not in self.review_rejected
+                and not (prod.anchor and not prod.from_search)
+                and self._affordable(prod, line)
+            ]
+            shown_full = 0
+            shown_hit = 0
+            for prod in usable:
+                if prod.opened:
+                    if shown_full >= 8 or used >= 6500:
+                        continue
+                    record = self._listing_record(prod, line, 900)
+                    used += len(record)
+                    shown_full += 1
+                    full.append(f"item {number} FULL {record}")
+                else:
+                    if shown_hit >= 14:
+                        continue
+                    shown_hit += 1
+                    hits.append(f"item {number} HIT {json.dumps(row_sniff_record(prod, limit=320), default=str)}")
+        if not full and not hits:
+            return None
+        names = "; ".join(f"item {number} ({line.label})" for number, line in needy)
+        text = (
+            f"{ATTR_READ_CONTRACT}\n\nREQUEST:\n{(self.query or '')[:1500]}\n\n"
+            f"NEEDS IN FORCE (tags show the source of each need):\n{format_force_ledger(self, tags=True)}\n\n"
+            f"ITEMS STILL WITHOUT A LISTING: {names}"
+        )
+        if full:
+            text += "\n\nFULL RECORDS (newest first):\n" + "\n".join(full)
+        if hits:
+            text += "\n\nHIT ROWS NOT OPENED:\n" + "\n".join(hits)
+        return text
+
+    def _sweep_read(self, needy: list[tuple[int, Line]]) -> dict[str, Any] | None:
+        body = self._sweep_prompt(needy)
+        if body is None:
+            return None
+        return self._ask_json("sweep", REFUSE_SWEEP_CONTRACT, body)
+
+    def _sweep_fits(self, got: dict[str, Any], needy: list[tuple[int, Line]]) -> dict[int, list[str]]:
+        refused = self.apply_set_aside(got.get("set_aside"))
+        raw = got.get("fits")
+        if isinstance(raw, list) and len(self.lines) == 1:
+            raw = {"1": raw}
+        wanted = {number for number, _line in needy}
+        found: dict[int, list[str]] = {}
+        if not isinstance(raw, dict):
+            return found
+        for key, ids in raw.items():
+            match = re.search(r"\d+", str(key))
+            number = int(match.group()) if match else (1 if len(self.lines) == 1 else None)
+            if number is None or number in refused or number not in wanted or not 1 <= number <= len(self.lines):
+                continue
+            line = self.lines[number - 1]
+            valid: list[str] = []
+            for pid in self._as_list(ids)[:4]:
+                prod = line.pool.get(str(pid).strip())
+                if prod is None or prod.id in self.sweep_adopted or prod.id in valid or prod.id in self.review_rejected:
+                    continue
+                if prod.stock is False or self._buy_veto_kind(prod, line) in ("out_of_stock", "over_cap", "field_clash"):
+                    continue
+                valid.append(prod.id)
+            if valid:
+                found[number] = valid
+        return found
+
+    def _sweep_open(self, targets: list[tuple[Line, str]]) -> int:
+        if not self.inspect:
+            return 0
+        spare = self.max_steps - self.step - 5
+        sent = 0
+        for line, pid in targets[:6]:
+            if sent >= spare or self.finished or self._time_low():
+                break
+            prod = line.pool.get(pid)
+            if prod is None or prod.opened:
+                continue
+            self.open_mark.add(pid)
+            line.opens = [item for at, item in enumerate(line.opens) if at < line.open_at or item[1] != pid]
+            if self._send({"op": "open", "tool": self.inspect[0].name, "ids": [pid], "line": line}):
+                sent += 1
+        return sent
+
+    def _sweep_wanted(self) -> bool:
+        return (
+            self.refuse_tool is not None
+            and bool(self.lines)
+            and self.refuse_sweeps < 3
+            and self.calls <= _CALL_CAP - 2
+            and not self._time_low()
+            and self.max_steps - self.step >= 3
+            and self.budget.allow("sweep")
+            and any(line.pool for line in self.lines)
+            and not self._budget_impossible()
+        )
+
+    def sweep_before_refuse(self) -> bool:
+        """True when refusing may go ahead. False when a fit was put back in play."""
+
+        if not self._sweep_wanted():
+            return True
+        mark = self._sweep_mark()
+        if mark in self.refuse_sweep_marks:
+            return True
+        self.refuse_sweep_marks.add(mark)
+        needy = self._sweep_needy()
+        if not needy:
+            return True
+        self.refuse_sweeps += 1
+        got = self._sweep_read(needy)
+        if got is None:
+            return True
+        fits = self._sweep_fits(got, needy)
+        wanted_open = [str(pid).strip() for pid in self._as_list(got.get("open"))]
+        for number, ids in fits.items():
+            wanted_open.extend(pid for pid in ids if not self.lines[number - 1].pool[pid].opened)
+        targets: list[tuple[Line, str]] = []
+        for pid in dict.fromkeys(wanted_open):
+            for _number, line in needy:
+                prod = line.pool.get(pid)
+                if prod is not None and not prod.opened:
+                    targets.append((line, pid))
+                    break
+        if targets and self.refuse_open_rounds < 1:
+            self.refuse_open_rounds += 1
+            if self._sweep_open(targets) and self._sweep_wanted():
+                again = self._sweep_read(needy)
+                if again is not None:
+                    got = again
+                    fits = self._sweep_fits(got, needy)
+        if not fits or any(number not in fits for number, _line in needy):
+            self.refuse_sweep_marks.add(self._sweep_mark())
+            return True
+        picks: list[tuple[Line, list[str]]] = []
+        for number, line in needy:
+            ids = list(fits[number])
+            if self._wants_cheap():
+                ids.sort(key=lambda pid: (line.pool[pid].price is None, line.pool[pid].price or 0))
+            picks.append((line, ids))
+        self.refuse_candidates = [pid for _line, ids in picks for pid in ids]
+        for line, ids in picks:
+            prod = line.pool[ids[0]]
+            self.sweep_adopted.add(prod.id)
+            self._install_pick(line, prod)
+        return False
+
+    def _sweep_gate(self) -> bool:
+        try:
+            return not self.sweep_before_refuse()
+        except Exception:
+            return False
+
     def _swap_intent(self) -> dict[str, Any] | None:
         if not self._wants_cheap() or self.cart_tool is None:
             return None
@@ -6286,7 +7515,9 @@ class Session:
         chosen = self._choose(line)
         if chosen and chosen.id not in ids:
             ids.append(chosen.id)
-        ids = ids[:want]
+        ranked = self._ranked(line)
+        rank_pos = {prod.id: index for index, prod in enumerate(ranked)}
+        ids = sorted(dict.fromkeys(ids), key=lambda pid: rank_pos.get(pid, 10**6))[:want]
         opens: list[tuple[str, str]] = []
         for index, pid in enumerate(ids):
             tools = self.inspect if index == 0 else self.inspect[:1]
@@ -6298,6 +7529,110 @@ class Session:
                 line.opens.append(item)
         if self.compare_tool and len(ids) >= self.compare_min:
             line.compares = [ids[: self.compare_max]]
+
+    def _line_index(self, line: Line) -> int:
+        try:
+            return self.lines.index(line) + 1
+        except ValueError:
+            return 1
+
+    def _row_sniff_needs(self, line: Line) -> tuple[str, ...]:
+        return frozen_need_key(line, self._line_index(line))
+
+    def _row_sniff_verdict(self, line: Line, prod_id: str) -> RowSniffVerdict | None:
+        kept = line.row_sniff.get(prod_id)
+        needs = getattr(line, "_row_sniff_key", None)
+        if kept is None:
+            return None
+        if needs != self._row_sniff_needs(line):
+            return None
+        return kept
+
+    def sniff_rows(self, line: Line, product_ids: list[str]) -> None:
+        if not product_ids or self._capped():
+            return
+        needs = self._row_sniff_needs(line)
+        if not needs:
+            return
+        if not self.budget.allow("judge") and self.budget.used.get("judge", 0) >= _ROLE_BUDGET.get("judge", 1):
+            return
+        todo: list[str] = []
+        for pid in dict.fromkeys(product_ids):
+            if pid not in line.pool:
+                continue
+            prod = line.pool[pid]
+            if prod.opened and prod.nested:
+                continue
+            if self._row_sniff_verdict(line, pid) is not None:
+                continue
+            todo.append(pid)
+            if len(todo) >= min(6, max(1, _ROLE_BUDGET.get("judge", 1) * 4)):
+                break
+        if not todo:
+            return
+        header = format_force_ledger(self, tags=False, line=line)
+        rows_block = "\n".join(f"{pid}: {json.dumps(row_sniff_record(line.pool[pid]), default=str)}" for pid in todo)
+        prompt = (
+            f"{ROW_SNIFF_CONTRACT}\n\n{ATTR_READ_CONTRACT}\n\n"
+            f"LINE AND REQUIREMENTS:\n{header}\n\nSEARCH HITS:\n{rows_block}"
+        )
+        data = self._complete(
+            "judge",
+            [
+                {"role": "system", "content": "Reply with one JSON object only."},
+                {"role": "user", "content": prompt},
+            ],
+            None,
+            None,
+        )
+        content = (message_of(data).get("content") if data else "") or ""
+        verdicts = parse_row_sniff_blob(content)
+        line._row_sniff_key = needs  # type: ignore[attr-defined]
+        if verdicts is None:
+            return
+        self.row_sniffs += 1
+        for pid in todo:
+            verdict = verdicts.get(pid, RowSniffVerdict(0, False))
+            line.row_sniff[pid] = verdict
+
+    def prime_product_pages(self, line: Line, ids: list[str], *, keep: int | None = None) -> list[str]:
+        if not self.inspect or self._time_low():
+            return []
+        room = self.max_steps - self.step
+        default_k = 4 if len(self.lines) <= 1 else 3
+        if self.calls >= 28 or room <= 10:
+            k = 2
+        else:
+            k = keep if keep is not None else default_k
+        k = max(1, min(k, 6))
+        queued = {pid for _, pid in line.opens}
+        opened: list[str] = []
+        batch: list[str] = []
+        for pid in ids:
+            if len(opened) >= k:
+                break
+            prod = line.pool.get(pid)
+            if prod is None or prod.opened or pid in self.open_mark:
+                continue
+            if pid in queued:
+                continue
+            line.opens.append((self.inspect[0].name, pid))
+            queued.add(pid)
+            self.open_mark.add(pid)
+            batch.append(pid)
+            opened.append(pid)
+            self.pages_primed += 1
+        if self.compare_tool and len(batch) >= self.compare_min and room > 8:
+            line.compares = [batch[: self.compare_max]]
+        return opened
+
+    def _sniff_sort_key(self, line: Line, prod: Product) -> tuple[int, int, int]:
+        verdict = self._row_sniff_verdict(line, prod.id)
+        if verdict is None:
+            return (1, 0, 0 if prod.opened else 1)
+        if verdict.breaks:
+            return (2, 0, 0 if prod.opened else 1)
+        return (0, -verdict.met_count, 0 if prod.opened else 1)
 
     def _note_drop(self, reason: str) -> None:
         self.drop_reasons[reason] = self.drop_reasons.get(reason, 0) + 1
@@ -6366,9 +7701,18 @@ class Session:
             return 0
         if len(self.lines) > 1:
             limit = min(limit, 2)
+        ranked = self._ranked(line)
+        ids = [
+            prod.id
+            for prod in ranked
+            if not prod.opened and prod.id not in line.decide_exclude
+        ]
+        primed = self.prime_product_pages(line, ids, keep=limit)
+        if primed:
+            return len(primed)
         queued = {pid for _, pid in line.opens}
         added = 0
-        for prod in self._finalists(line, 8):
+        for prod in ranked:
             if prod.opened or prod.id in queued or prod.id in line.decide_exclude:
                 continue
             line.opens.append((self.inspect[0].name, prod.id))
@@ -6460,8 +7804,9 @@ class Session:
                 elif aisle_covers(prod, line, self.query or "") and self._aisle_ok(prod, line):
                     # Keep a right-aisle row even when a noun filter missed.
                     fitting.append(prod)
-                else:
-                    self._note_drop("no_fit")
+            sniff_ids = [prod.id for prod in fitting if not (prod.opened and prod.nested)]
+            if sniff_ids:
+                self.sniff_rows(line, sniff_ids)
 
             def shown(prod: Product) -> int:
                 return 0 if requirement_status(prod, line) == "yes" else 1
@@ -6488,6 +7833,7 @@ class Session:
                 return sorted(
                     fitting,
                     key=lambda prod: (
+                        self._sniff_sort_key(line, prod),
                         aisle_rank(prod),
                         shown(prod),
                         hinted(prod),
@@ -6501,6 +7847,7 @@ class Session:
             return sorted(
                 fitting,
                 key=lambda prod: (
+                    self._sniff_sort_key(line, prod),
                     aisle_rank(prod),
                     shown(prod),
                     hinted(prod),
@@ -6916,17 +8263,14 @@ class Session:
                 break
         # Never send only one row when more qualifying rows exist.
         if len(rows) < 2:
-            for prod in list(line.pool.values()):
+            for prod in self._ranked(line) + list(line.pool.values()):
                 if prod.stock is False or not self._affordable(prod, line):
                     self._note_drop("stock_or_cap")
                     continue
                 if not self._aisle_ok(prod, line):
                     self._note_drop("aisle_audience")
                     continue
-                if self._qualifies(prod, line) or aisle_covers(prod, line, request):
-                    add(prod)
-                else:
-                    self._note_drop("no_fit")
+                add(prod)
                 if len(rows) >= 12:
                     break
         if not rows:
@@ -7216,6 +8560,8 @@ class Session:
             "product": line.label,
             "quantity": line.qty,
             "money": self.plan.get("budget"),
+            "requirements_ledger": format_force_ledger(self, tags=True, line=line),
+            "reading_contract": ATTR_READ_CONTRACT,
             "rows": rows,
         }
         messages = [
@@ -7325,7 +8671,8 @@ class Session:
             cap = int(self.plan.get("message_cap") or 0)
         except (TypeError, ValueError):
             cap = 0
-        if self.asks_sent >= max(0, min(2, cap)):
+        # Do not spend probe budget here beyond the shared ≤2 ask hard cap.
+        if self.asks_sent >= max(0, min(2, cap, int(self.ask_target or 0) or 2)):
             return None
         prod = self._closest_stocked(line)
         if prod is None:
@@ -7348,6 +8695,9 @@ class Session:
     def _choose(self, line: Line) -> Product | None:
         """A stocked listing that is not contradicted. An unverified preference does not veto."""
 
+        pinned = self._pinned_pick(line)
+        if pinned is not None:
+            return pinned
         if line.decide and not line.decide_fallback:
             action = line.decide.get("action")
             if action == "buy":
@@ -7383,8 +8733,29 @@ class Session:
             and not aisle_audience_veto(prod, self.query or "")
         ]
         walk = plain if plain else ranked
+        walk = sorted(walk, key=lambda prod: self._sniff_sort_key(line, prod))
+        top_ids = [prod.id for prod in walk if not prod.opened][:6]
+        if top_ids:
+            self.prime_product_pages(line, top_ids, keep=3)
         for prod in walk:
             if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
+                continue
+            verdict = self._row_sniff_verdict(line, prod.id)
+            if verdict is not None and verdict.breaks:
+                continue
+            if requirement_status(prod, line) == "no":
+                continue
+            if field_clash(prod, self.query):
+                continue
+            if not self._strict_ok(prod, line):
+                continue
+            if verdict is not None and verdict.met_count > 0:
+                return prod
+        for prod in walk:
+            if prod.id in line.blocked or prod.id in line.decide_exclude or prod.stock is False:
+                continue
+            verdict = self._row_sniff_verdict(line, prod.id)
+            if verdict is not None and verdict.breaks:
                 continue
             if requirement_status(prod, line) == "no":
                 continue
@@ -8395,6 +9766,14 @@ class Session:
             line.chosen = None
 
     def _note_reply(self, line: Line, obs: Any) -> None:
+        # GRAFT:SHOPPER_PROBE — hear path for planned interview turns.
+        if self.shopper_probe.pending is not None and self.shopper_probe.absorb(line, obs):
+            line.asked = True
+            line.chosen = None
+            line.decide = None
+            line.decide_done = False
+            line.decide_fallback = False
+            return
         reply = longest_string(obs)
         if reply and reply_relaxes(reply):
             self._relax_asked(line)
@@ -8407,6 +9786,9 @@ class Session:
                     line.musts.append(opt)
                 if opt not in line.hard_musts:
                     line.hard_musts.append(opt)
+                if opt not in line.told:
+                    line.told.append(opt)
+                line.need_origin[opt] = "shopper_turn"
             line.chosen = None
             line.asked = True
             return
@@ -8436,11 +9818,11 @@ class Session:
             and self._reply_unusable(line, reply)
         ):
             refused = True
-        if refused and not line.reasked and self.asks_sent < self.plan["message_cap"]:
+        if refused and not line.reasked and self.asks_sent < min(2, int(self.plan.get("message_cap") or 0)):
             line.reasked = True
             line.asked = False
             line.ask_style = "single"
-            self.ask_target = min(self.plan["message_cap"], self.ask_target + 1)
+            self.ask_target = min(2, int(self.plan.get("message_cap") or 0), self.ask_target + 1)
             return
         if judged.get("dont_care") or (reply and reply_relaxes(reply) and not judged.get("keep_ids")):
             self._relax_asked(line)
