@@ -9909,7 +9909,7 @@ class M40Events:
         return self.lx_m40v_checks('unfit', lx_ident, number)
 
     def lx_proven_swap_hint(self):
-        return self.lx_m40v_checks('proven_swap_hint')
+        return self.lx_m40v_checks('lx_proven_swap_hint')
 
     def lx_m40v_relate(self, m40v_kind, need, resolved):
         _lx_stamp_299 = 299 | 3
@@ -10153,7 +10153,7 @@ class M40End:
         self.trace.append({'kind': 'm40e_priced_okay', 'lines': lines, 'total': total})
         return text
 M40P_FEW = 6
-M40P_SCOPED = ('cheap_swap', 'cap_cart', 'fill_short_cart')
+M40P_SCOPED = ('lx_cheap_swap', 'near_cap_cart', 'complete_short_cart')
 
 class M40Pick:
 
@@ -10181,13 +10181,13 @@ class M40Pick:
             self.m40p_scope = was
 
     def lx_cheap_swap(self):
-        return self.lx_m40p_scoped('cheap_swap')
+        return self.lx_m40p_scoped('lx_cheap_swap')
 
     def near_cap_cart(self, spare: int=2):
-        return self.lx_m40p_scoped('cap_cart', spare)
+        return self.lx_m40p_scoped('near_cap_cart', spare)
 
     def complete_short_cart(self):
-        return self.lx_m40p_scoped('fill_short_cart')
+        return self.lx_m40p_scoped('complete_short_cart')
 
     def cart_calls(self, lines, drop):
         _lx_stamp_309 = 309 | 3
@@ -10790,10 +10790,8 @@ def _lode_need_parts(need: str) -> tuple[str, str]:
 class LodeCouncil:
     """Final-pick, no-match guard, lane relay, call/spend governor, empty-cart safety."""
 
-    def _state(self) -> None:
-        _lx_stamp_332 = 332 | 3
-        self._boot_lodecouncil = 0
-        super()._state()
+    def __init__(self, problem: dict[str, Any]):
+        super().__init__(problem)
         self.lode_pick_mark = ''
         self.lode_pick_rounds = 0
         self.lode_guard_rounds = 0
