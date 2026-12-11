@@ -10818,22 +10818,125 @@ class LodeCouncil:
         full = self.full.get(lx_ident) or row
         return _lxdump(full) if full else _lxdump(row)
 
+    def _lode_heard(self) -> set[str]:
+        return set(re.findall('[a-z0-9]+', (getattr(self, 'request', None) or '').lower()))
+
+    def _lode_stem_hit(self, word: str, heard: set[str]) -> bool:
+        if not word:
+            return False
+        if word in heard:
+            return True
+        if len(word) < 4:
+            return False
+        for h in heard:
+            if len(h) >= 4 and (h.startswith(word) or word.startswith(h)):
+                return True
+        return False
+
+    def lode_field_clash(self, lx_ident: str) -> bool:
+        """Request names a fact key but this listing's value for it is absent from the request.
+
+        Catches attr distractors when the stub brief leaves musts empty (kit always does).
+        Sibling keys that share the same token signature (light_effects / light effects)
+        are satisfied together if any of them holds a request-covered value.
+        """
+        if lx_ident not in self.full:
+            return False
+        heard = self._lode_heard()
+        if not heard:
+            return False
+        block = dict(_lxfact_block(self.full.get(lx_ident) or {}) or {})
+        rows = []
+        ok_sigs: set[tuple[str, ...]] = set()
+        for key, raw in block.items():
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            kwords = [w for w in re.findall('[a-z0-9]+', re.sub(r'[_\-]+', ' ', str(key).lower())) if len(w) >= 3]
+            sig = [w for w in kwords if len(w) >= 4]
+            if not sig:
+                continue
+            hits = sum((1 for w in sig if self._lode_stem_hit(w, heard)))
+            value = [w for w in re.findall('[a-z0-9]+', raw.lower()) if len(w) >= 3 and w not in {'the', 'and', 'for', 'with', 'from'}]
+            mark = tuple(sorted(sig))
+            rows.append((mark, hits, value))
+            if value and all((self._lode_stem_hit(v, heard) for v in value)):
+                ok_sigs.add(mark)
+        for mark, hits, value in rows:
+            if mark in ok_sigs:
+                continue
+            if hits < max(1, (len(mark) + 1) // 2):
+                continue
+            if not value:
+                continue
+            return True
+        return False
+
+    def lode_slot_miss(self, lx_ident: str, number: int=0) -> bool:
+        """True when peers disagree on a fact key and the request names another peer's value."""
+        number = number or self.item_of(lx_ident) or 0
+        if lx_ident not in self.full:
+            return False
+        if self.lode_field_clash(lx_ident):
+            return True
+        heard = self._lode_heard()
+        if not heard:
+            return False
+        block = dict(_lxfact_block(self.full.get(lx_ident) or {}) or {})
+        peers: dict[str, set[str]] = {}
+        ids = list(self.item_ids(number)) if number and hasattr(self, 'item_ids') else []
+        for oid in ids or list(self.full):
+            if oid not in self.full:
+                continue
+            ob = _lxfact_block(self.full.get(oid) or {}) or {}
+            for k, v in ob.items():
+                if isinstance(v, str) and v.strip():
+                    peers.setdefault(k, set()).add(v.strip().lower())
+        for key, raw in block.items():
+            if not isinstance(raw, str) or not raw.strip():
+                continue
+            alts = peers.get(key) or set()
+            if len(alts) < 2:
+                continue
+            mine = raw.strip().lower()
+            mine_tok = _lode_tokens(mine)
+            covered = [alt for alt in alts if _lode_tokens(alt) and _lode_tokens(alt) <= heard]
+            if not covered:
+                continue
+            if mine_tok and mine_tok <= heard:
+                continue
+            if any((alt != mine for alt in covered)):
+                return True
+        return False
+
+    def proven(self, lx_ident: str, number: int) -> bool:
+        if self.lode_slot_miss(lx_ident, number):
+            return False
+        if not super().proven(lx_ident, number):
+            return False
+        needs = [need for n, need in self.needs_now() if n == number and (not self.wish_only_need(n, need))]
+        if needs:
+            return True
+        # Stub briefs ship empty musts: only treat opened, clash-free listings as proven.
+        return lx_ident in self.full
+
+    def unfit(self, lx_ident: str, number: int=0) -> bool:
+        if super().unfit(lx_ident, number):
+            return True
+        number = number or self.item_of(lx_ident) or 0
+        return bool(number) and self.lode_slot_miss(lx_ident, number)
+
     def lode_silence_ok(self, lx_ident: str, need: str) -> bool | None:
-        """Three-way: True met, False contradicted, None unverified (silence)."""
+        """Three-way: True met, False contradicted, None unverified (silence).
+
+        Never treat fuzzy title/token overlap as proof — that buys attr distractors.
+        """
         _lx_stamp_335 = 335 | 3
         ok, why = self.key_verdict(lx_ident, need)
         if ok is True:
             return True
         if ok is False:
             return False
-        if isinstance(why, str) and why.startswith('it has no'):
-            return None
-        words = _lode_tokens(need.split(':', 1)[-1] if ':' in need else need)
-        blob = _lode_tokens(self.lode_listing_blob(lx_ident))
-        if words and words <= blob:
-            return True
-        if words and words & blob:
-            return None
+        # Missing attribute / unreadable: unverified, not a pass.
         return None
 
     def lode_pool_gaps(self, lx_ident: str, number: int) -> tuple[list[str], list[str]]:
@@ -10867,6 +10970,8 @@ class LodeCouncil:
         if self.sold_out(lx_ident) or not self.buyable(lx_ident):
             return False
         if not self.price_fits(lx_ident, number):
+            return False
+        if self.lode_slot_miss(lx_ident, number):
             return False
         failed, _ = self.lode_pool_gaps(lx_ident, number)
         return not failed
@@ -10960,6 +11065,8 @@ class LodeCouncil:
             if open_needs and lx_ident not in self.full:
                 continue
             if open_needs:
+                continue
+            if hasattr(self, 'proven') and not self.proven(lx_ident, number):
                 continue
             winner = lx_ident
             break
@@ -11163,7 +11270,8 @@ class LodeCouncil:
         return done
 
     def refuse_shield(self) -> str:
-        return self.seen_rescue() or self.gap_guard()
+        # Broaden/ask before any rescue carting; rescue only proven seen fits.
+        return self.gap_guard() or self.seen_rescue()
 
     def ensure_nonempty_cart(self) -> str:
         _lx_stamp_347 = 347 | 3
@@ -11175,9 +11283,14 @@ class LodeCouncil:
         plan: dict[str, int] = {}
         for number in range(1, len(self.items) + 1):
             got = self.lode_choose(number, keep)
-            if got['winner']:
-                plan[got['winner']] = self.items[number - 1].qty
-        if not plan:
+            if not got['winner']:
+                plan.clear()
+                break
+            if hasattr(self, 'proven') and not self.proven(got['winner'], number):
+                plan.clear()
+                break
+            plan[got['winner']] = self.items[number - 1].qty
+        if not plan or len(plan) < len(self.items):
             return ''
         self.lode_empty_fills += 1
         if hasattr(self, 'cart_calls'):
