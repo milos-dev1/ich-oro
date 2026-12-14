@@ -50,3 +50,18 @@ Copy the verified file to `myagents/oro_alexander_<shortsha>.py` (first 8 chars 
 
 ## Cross-hotkey lineage
 The default hotkey (XING v2 base) and oro2 (Love You v4 base) must stay separate lineages: never copy code between `myagents/oro_alexander*.py` and `myagents/oro_h*.py`; if the other file exists, also run `overlap_gate.py` against it with `priv:` and require PASS (< 0.85).
+
+## Race-derived fixes (general logic only)
+
+1. **Treat an unclear reply as a request to re-ask, not as "no preference".** When the shopper's reply to a question says they did not follow it, or asks for it again, shorter, or in simpler words, mark that subject as still open. If a message is left, send one short follow-up about the same subject that names a single property in everyday words and avoids catalog-style property names. Never move on to a different subject while the current one is open and a message is left. Today most unclear replies are followed by a question about another subject or by no further question.
+
+2. **Finish split requests, and keep asking one property at a time afterwards.** When the shopper asks for questions singly, the next message must ask only the first property of that same subject. Once the shopper has asked for this, every later message in the episode asks about one property only.
+
+3. **Budget messages so a re-ask is possible.** Plan the opening questions as one property per message wherever the message budget is small, and hold back at least one message for re-asking or for a step due before checkout. Do not use the last message on a new subject while an earlier subject is still open.
+
+4. **Do not decline because questions went unanswered.** An unanswered or unclear reply means the preference is unknown, not that nothing fits. Before ending without a purchase, re-ask any open subject if a message is left. If none is left, order the best candidate that meets every requirement that is known, preferring one already placed in the cart. End without a purchase only when the search shows that no listing meets the known requirements, or when the request requires it.
+
+5. **React to what the shopper says back at the ending.** When an attempt to order or to end without a purchase gets a reply instead of finishing, read that reply as a change. If it relaxes a requirement, states a new spending limit, or says the chosen listing changed or is unavailable, update the requirements and the cart and continue: search again, swap the affected line, and try again. Do not repeat the same ending.
+
+6. **Check request-stated steps again after the cart last changes.** Keep a checklist of the steps the request requires besides choosing the items, including any step a later reply adds. Before ordering, or before ending without a purchase, confirm from the record that each due step was done after the cart last changed, and do any missing step if messages and steps allow. A step that needs a shopper reply is not done until that reply arrives.
+
